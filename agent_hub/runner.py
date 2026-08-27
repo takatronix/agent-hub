@@ -9,7 +9,7 @@ Config (JSON), e.g. runner.json:
     {"name": "claude-a", "kind": "claude", "env": {"CLAUDE_CONFIG_DIR": "~/.claude-a"}},
     {"name": "claude-b", "kind": "claude", "env": {"CLAUDE_CONFIG_DIR": "~/.claude-b"}, "model": "opus"},
     {"name": "codex",    "kind": "codex"},
-    {"name": "kimi",     "kind": "command", "command": ["kimi", "--print", "--output-format", "stream-json"], "jsonl": true},
+    {"name": "kimi",     "kind": "kimi",   "model": "kimi-code/k3"},
     {"name": "fake-1",   "kind": "fake"}
   ],
   "workdir_root": "~/work",

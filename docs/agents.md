@@ -51,7 +51,7 @@ HUB_URL=http://127.0.0.1:8765 HUB_TOKEN=change-me-write-token \
   bin/hub-runner --agent fake-a=fake --agent fake-b=fake
 ```
 
-`deploy/install-runner.sh` は `claude` / `codex` / `kimi` を検出して `~/.agent-hub/runner.json` を自動生成する（`cursor` と `api` は手で足す）。手順は [setup §3](setup.md#3-runner-を入れる)。
+`deploy/install-runner.sh` は `claude` / `codex` / `kimi` / `cursor-agent` を検出して `~/.agent-hub/runner.json` を自動生成する（`api` 種別は手で足す）。手順は [setup §3](setup.md#3-runner-を入れる)。
 
 ## `runner.json` トップレベルの全キー
 

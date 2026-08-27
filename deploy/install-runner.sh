@@ -11,6 +11,7 @@ if [ ! -f ~/.agent-hub/runner.json ]; then
   command -v claude >/dev/null 2>&1 || [ -x ~/.local/bin/claude ] && add "{\"name\":\"claude-$HOST\",\"kind\":\"claude\",\"model\":\"opus\"}"
   command -v codex  >/dev/null 2>&1 || [ -x ~/.local/bin/codex  ] && add "{\"name\":\"codex-$HOST\",\"kind\":\"codex\"}"
   command -v kimi   >/dev/null 2>&1 || [ -x ~/.local/bin/kimi   ] && add "{\"name\":\"kimi-$HOST\",\"kind\":\"kimi\"}"
+  command -v cursor-agent >/dev/null 2>&1 || [ -x ~/.local/bin/cursor-agent ] && add "{\"name\":\"cursor-$HOST\",\"kind\":\"cursor\"}"
   add "{\"name\":\"fake-$HOST\",\"kind\":\"fake\"}"
   python3 - "$HUB_URL" "$TOKEN" "$HOST" "$agents" <<'PY'
 import json,sys,os

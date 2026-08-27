@@ -63,7 +63,7 @@ UI からミッションを**作る**には書き込みトークン `HUB_TOKEN` 
 ここまで通れば配線は正しい。あとは `fake` を実エージェントに置き換える:
 
 ```bash
-# 各マシンで（claude / codex / kimi を検出して ~/.agent-hub/runner.json を生成し、systemd があれば常駐化）
+# 各マシンで（claude / codex / kimi / cursor を検出して ~/.agent-hub/runner.json を生成し、systemd があれば常駐化）
 git clone <this repo> ~/agent-hub && cd ~/agent-hub
 deploy/install-runner.sh http://<hub-tailscale-ip>:8765 <HUB_TOKEN>
 ```

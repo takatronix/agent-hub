@@ -109,7 +109,7 @@ deploy/install-runner.sh http://<hub-tailscale-ip>:8765 <HUB_TOKEN>
 
 `install-runner.sh` がやること:
 
-1. `~/.agent-hub/runner.json` が**無ければ**生成。PATH と `~/.local/bin` から `claude` / `codex` / `kimi` を検出して `claude-<host>` / `codex-<host>` / `kimi-<host>` を登録し（`claude` は `model: opus`）、配線確認用の `fake-<host>` も足す（`<host>` = `hostname -s`）。既にあれば触らない。**`cursor-agent` と `api` 種別は検出しない**ので、使うなら生成後に手で足す（[agents.md](agents.md)）。
+1. `~/.agent-hub/runner.json` が**無ければ**生成。PATH と `~/.local/bin` から `claude` / `codex` / `kimi` / `cursor-agent` を検出して `claude-<host>` / `codex-<host>` / `kimi-<host>` / `cursor-<host>` を登録し（`claude` は `model: opus`）、配線確認用の `fake-<host>` も足す（`<host>` = `hostname -s`）。既にあれば触らない。**`api` 種別は検出しない**（API キーが要るため）ので、使うなら生成後に手で足す（[agents.md](agents.md)）。
 2. systemd があり **パスワードなし sudo が使えれば** `agent-hub-runner@<user>` を enable + start。使えなければ手動起動のコマンドを表示して終わる（rtx4090 のように sudo が無いマシンはこちら）。
 
 生成された `runner.json` を確認・編集（`model` の既定は `opus`。理由は §5）:

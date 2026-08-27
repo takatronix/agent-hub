@@ -457,7 +457,7 @@ def main() -> None:
     load_dotenv()
     host = os.environ.get("HUB_HOST", "127.0.0.1")
     port = int(os.environ.get("PORT") or os.environ.get("HUB_PORT") or 8765)
-    data_dir = Path(os.environ.get("HUB_DATA_DIR") or Path.home() / ".agent-hub")
+    data_dir = Path(os.environ.get("HUB_DATA_DIR") or Path.home() / ".agent-hub").expanduser()
     store = Store(data_dir / "hub.sqlite3", data_dir / "artifacts")
     notifier = Notifier(os.environ.get("HUB_PUBLIC_URL"), os.environ.get("HUB_NTFY_URL"))
     hub = Hub(store, os.environ.get("HUB_TOKEN"), os.environ.get("HUB_READ_TOKEN"), notifier=notifier)
