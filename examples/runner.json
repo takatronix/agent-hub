@@ -1,0 +1,22 @@
+{
+  "hub": "http://hub-host:8765",
+  "token": "change-me-write-token",
+  "host": "runner-host",
+  "workdir_root": "~",
+  "flush_interval": 1.0,
+  "agents": [
+    {"name": "claude-runner-host", "kind": "claude", "description": "Claude Code account A",
+     "env": {"CLAUDE_CONFIG_DIR": "~/.claude"}, "model": "opus", "skip_permissions": true},
+    {"name": "claude-runner-host-b", "kind": "claude", "description": "Claude Code account B",
+     "env": {"CLAUDE_CONFIG_DIR": "~/.claude-b"}, "model": "opus"},
+    {"name": "codex-runner-host", "kind": "codex", "sandbox": "workspace-write", "bypass_sandbox": false},
+    {"name": "kimi-runner-host", "kind": "kimi", "model": "kimi-code/k3", "thinking": true},
+    {"name": "cursor-runner-host", "kind": "cursor", "force": true},
+    {"name": "grok", "kind": "api", "base_url": "https://api.x.ai/v1", "model": "grok-4.6",
+     "api_key_env": "XAI_API_KEY", "price_in": 2.0, "price_out": 6.0},
+    {"name": "kimi-api", "kind": "api", "base_url": "https://api.moonshot.ai/v1", "model": "kimi-k2-thinking",
+     "api_key_env": "MOONSHOT_API_KEY"},
+    {"name": "my-cli", "kind": "command", "command": ["my-agent", "--output", "jsonl"], "stdin": true, "jsonl": true},
+    {"name": "fake-runner-host", "kind": "fake", "delay": 0.05}
+  ]
+}
