@@ -100,14 +100,14 @@ online agent だけを返す。`include_offline:true` なら offline も含め�
 
 #### `dispatch`
 
-1 agent に single recipe を送る。`model` は run の `spec.models[agent]` に変換される。`workdir` は Runner が動くマシン上の絶対パスを指定する。
+1 agent に single recipe を送る。`model` は run の `spec.models[agent]` に変換される。claude は `opus` / `fable` / `sonnet`、codex は `gpt-6-astra` などのモデル名で、`gpt-6-astra@ultra` のように `モデル@effort` と書くと reasoning effort も指定できる。`workdir` は Runner が動くマシン上の絶対パスを指定する。
 
 ```json
 {
   "agent": "codex-mac",
   "prompt": "テストを実行して失敗を要約して",
   "workdir": "/srv/project",
-  "model": "gpt-5",
+  "model": "gpt-6-astra@ultra",
   "project": "backend",
   "wait": true,
   "timeout": 1200
@@ -124,7 +124,7 @@ online agent だけを返す。`include_offline:true` なら offline も含め�
   "solvers": ["claude-a", "codex-b", "kimi-c"],
   "reviewers": ["claude-a", "codex-b", "kimi-c"],
   "synthesizer": "claude-a",
-  "models": {"claude-a":"opus"},
+  "models": {"claude-a":"opus", "codex-b":"gpt-6-astra@ultra"},
   "auto_angles": true,
   "planner": "claude-a",
   "workdir": "/srv/robot",
@@ -144,7 +144,7 @@ leader による分担、members の並列作業、integrator の統合、review
   "members": ["claude-a", "codex-b", "kimi-c"],
   "integrator": "claude-a",
   "reviewers": ["codex-b", "kimi-c"],
-  "models": {"claude-a":"opus"},
+  "models": {"claude-a":"opus", "codex-b":"gpt-6-astra@ultra"},
   "workdir": "/srv/project",
   "wait": false
 }

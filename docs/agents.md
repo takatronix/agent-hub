@@ -83,7 +83,7 @@ HUB_URL=http://127.0.0.1:8765 HUB_TOKEN=change-me-write-token \
 | `name` | string | なし（必須） | Hub 上の一意な宛先名。Runner は起動時に検証しないため、**Hub 全体で重複させない** |
 | `kind` | string | `command` | `claude` / `codex` / `api` / `command` / `kimi` / `cursor` / `fake` のいずれか。未知の値は task 実行時に失敗する |
 | `description` | string | なし | heartbeat の `meta` に載る、人向けの説明。実行内容には影響しない |
-| `model` | string | アダプタ依存 | `claude` / `codex` / `api` / `kimi` / `cursor` のモデル指定。heartbeat の `meta` にも載り、UI の配役プロフィールに使われる |
+| `model` | string | アダプタ依存 | `claude` / `codex` / `api` / `kimi` / `cursor` のモデル指定。heartbeat の `meta` にも載り、UI の配役プロフィールに使われる。`codex` は未指定でも `~/.codex/config.toml` の既定モデルを検出して `meta.model` に載せる（`meta.model_source: "cli-config"`） |
 | `env` | object<string,string> | `{}` | `claude` / `codex` / `command` / `kimi` / `cursor` のサブプロセスへ追加する環境変数。値の `$VAR` と `~` を展開する。`api` はこのキーを使わない |
 | `bin` | string | アダプタ依存 | `claude` / `codex` / `kimi` / `cursor` が起動する実行ファイル（PATH に無いときはフルパス） |
 | `args` | array<string> | `[]` | 上記 4 種の専用 CLI アダプタで、Runner が生成した引数の後ろへ追加する引数。`command` では `command` 配列に直接書く |
@@ -143,27 +143,32 @@ claude -p --verbose --output-format stream-json
 
 ```text
 codex exec --json --skip-git-repo-check
-  [--model MODEL] [--sandbox SANDBOX]
+  [--model MODEL] [-c model_reasoning_effort="EFFORT"] [--sandbox SANDBOX]
   [--dangerously-bypass-approvals-and-sandbox] [ARGS...]
 ```
 
 | キー | 型 | 既定値 | 説明 |
 |---|---|---|---|
 | `bin` | string | `codex` | CLI のパスまたはコマンド名 |
-| `model` | string | CLI の既定値 | `--model` |
+| `model` | string | CLI の既定値（`~/.codex/config.toml` の `model`） | `--model`。`gpt-6-astra` / `gpt-5.6-sol` など。**`モデル@effort`**（例 `gpt-6-astra@ultra`）と書くと reasoning effort も同時に指定できる。run ごとの上書き（UI / MCP の `models`）も同じ書式 |
+| `reasoning_effort` | string | CLI の既定値 | `-c model_reasoning_effort="…"`。`minimal` / `low` / `medium` / `high` / `xhigh` / `ultra`。`model` に `@effort` が付いていればそちらが優先 |
 | `sandbox` | string / false / null | `workspace-write` | truthy な値なら `--sandbox VALUE` を付ける。空文字・false・null なら `--sandbox` 自体を省略 |
 | `bypass_sandbox` | boolean | `false` | true のとき `--dangerously-bypass-approvals-and-sandbox` を付ける |
 | `args` | array<string> | `[]` | 生成済みオプションの後ろに追加 |
-| `env` | object | `{}` | CLI 用の環境変数。複数アカウントは `CODEX_HOME` で切り替える |
+| `env` | object | `{}` | CLI 用の環境変数。複数アカウントは `CODEX_HOME` で切り替える（既定モデルの検出もその `config.toml` を見る） |
 
 ```json
 {
   "name": "codex-local",
   "kind": "codex",
+  "model": "gpt-6-astra",
+  "reasoning_effort": "ultra",
   "sandbox": "workspace-write",
   "bypass_sandbox": false
 }
 ```
+
+> **GPT-6 Astra（`gpt-6-astra`）は codex-cli 0.153 以降が必要。** 0.146 / 0.149 では API が `The 'gpt-6-astra' model requires a newer version of Codex` を返して失敗する（2026-09-10 確認、0.153.4 で動作）。Runner のマシンで `codex update`（Homebrew cask なら `brew upgrade --cask codex`）してから使う。`model` を書かないと各マシンの `~/.codex/config.toml` の既定に従うので、マシンごとにモデルが揃わない。揃えたいなら `runner.json` に明示する。
 
 ### `api`
 

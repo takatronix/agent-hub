@@ -8,7 +8,7 @@ Config (JSON), e.g. runner.json:
   "agents": [
     {"name": "claude-a", "kind": "claude", "env": {"CLAUDE_CONFIG_DIR": "~/.claude-a"}},
     {"name": "claude-b", "kind": "claude", "env": {"CLAUDE_CONFIG_DIR": "~/.claude-b"}, "model": "opus"},
-    {"name": "codex",    "kind": "codex"},
+    {"name": "codex",    "kind": "codex",  "model": "gpt-6-astra", "reasoning_effort": "ultra"},
     {"name": "kimi",     "kind": "kimi",   "model": "kimi-code/k3"},
     {"name": "fake-1",   "kind": "fake"}
   ],
@@ -29,7 +29,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from .adapters import ADAPTERS, AdapterResult
+from .adapters import ADAPTERS, AdapterResult, default_model
 from .client import HubClient
 from .util import load_dotenv, now_iso
 
@@ -48,13 +48,24 @@ class AgentWorker(threading.Thread):
         self.workdir_root = workdir_root
         self.stop = threading.Event()
         self.current: str | None = None
+        # model the CLI will use when cfg has none (e.g. codex: ~/.codex/config.toml) -> shown as the UI default
+        try:
+            self.default_model = "" if cfg.get("model") else default_model(self.kind, cfg)
+        except Exception:  # noqa: BLE001
+            self.default_model = ""
+
+    def heartbeat_meta(self) -> dict[str, Any]:
+        meta = {k: v for k, v in self.cfg.items() if k in ("model", "reasoning_effort", "command", "description")}
+        if not meta.get("model") and self.default_model:
+            meta["model"] = self.default_model
+            meta["model_source"] = "cli-config"
+        return meta
 
     def heartbeat(self, status: str) -> None:
         try:
             self.client.post("/api/agents/heartbeat", {
                 "name": self.name_, "kind": self.kind, "host": self.host, "status": status,
-                "current_task": self.current,
-                "meta": {k: v for k, v in self.cfg.items() if k in ("model", "command", "description")},
+                "current_task": self.current, "meta": self.heartbeat_meta(),
             })
         except Exception as e:  # noqa: BLE001
             log(f"[{self.name_}] heartbeat failed: {e}")

@@ -12,7 +12,7 @@ from . import league
 from .util import load_dotenv, truncate
 
 INSTRUCTIONS = (
-    "agent-hub lets you delegate work to other AI agents (Claude on other accounts/machines, Codex, Kimi) "
+    "agent-hub lets you delegate work to other AI agents (Claude on other accounts/machines, Codex/GPT-6 Astra, Kimi, Grok) "
     "and run cross-vendor review panels. Use list_agents to see who is online, dispatch for a single job, "
     "review_panel to have several agents solve + review each other + synthesize. Results are stored on the hub "
     "and visible in the web UI; always report the run URL to the user."
@@ -140,12 +140,12 @@ TOOLS: list[tuple[str, str, dict[str, Any], Callable[[dict[str, Any]], Any]]] = 
     ("dispatch", "Send one prompt to one agent and (by default) wait for its final answer.",
      {"type": "object", "required": ["agent", "prompt"], "properties": {
          "agent": {"type": "string"}, "prompt": {"type": "string"}, "workdir": {"type": "string", "description": "absolute path on the runner machine"},
-         "model": {"type": "string", "description": "model override for this job, e.g. opus / fable / sonnet"},
+         "model": {"type": "string", "description": "model override for this job. claude: opus / fable / sonnet; codex: gpt-6-astra, gpt-6-astra@ultra (model@reasoning_effort), gpt-5.6-sol"},
          "project": {"type": "string"}, "title": {"type": "string"}, "wait": {"type": "boolean"}, "timeout": {"type": "number"}}}, t_dispatch),
     ("review_panel", "Cross-vendor review: each solver answers independently, reviewers critique each other, synthesizer merges. Returns the synthesized result.",
      {"type": "object", "required": ["prompt", "solvers"], "properties": {
          "prompt": {"type": "string"}, "solvers": AGENT_ARR, "reviewers": AGENT_ARR, "synthesizer": {"type": "string"},
-         "models": {"type": "object", "description": "per-agent model override, e.g. {\"claude-aspa1\": \"opus\"}", "additionalProperties": {"type": "string"}},
+         "models": {"type": "object", "description": "per-agent model override, e.g. {\"claude-aspa1\": \"fable\", \"codex-aspa1\": \"gpt-6-astra@ultra\"}", "additionalProperties": {"type": "string"}},
          "angles": {"type": "object", "description": "per-solver assigned viewpoint/focus text so agents divide the problem instead of duplicating work", "additionalProperties": {"type": "string"}},
          "auto_angles": {"type": "boolean", "description": "default true: a planner agent assigns angles from agent profiles (traits + leaderboard) before solving"},
          "planner": {"type": "string", "description": "agent that assigns angles (default: synthesizer)"},
@@ -154,7 +154,7 @@ TOOLS: list[tuple[str, str, dict[str, Any], Callable[[dict[str, Any]], Any]]] = 
     ("team", "Cooperative division of labor: a leader splits the job into per-member assignments, members work in parallel, integrator merges, everyone reviews, integrator finalizes. DEFAULT for building things together.",
      {"type": "object", "required": ["prompt", "members"], "properties": {
          "prompt": {"type": "string"}, "members": AGENT_ARR, "integrator": {"type": "string"}, "reviewers": AGENT_ARR,
-         "models": {"type": "object", "additionalProperties": {"type": "string"}}, "workdir": {"type": "string"},
+         "models": {"type": "object", "description": "per-agent model override, e.g. {\"codex-aspa1\": \"gpt-6-astra@ultra\"}", "additionalProperties": {"type": "string"}}, "workdir": {"type": "string"},
          "project": {"type": "string"}, "title": {"type": "string"}, "wait": {"type": "boolean"}, "timeout": {"type": "number"}}}, t_team),
     ("parallel", "Same prompt to several agents at once; answers are then anonymously cross-scored (no synthesis).",
      {"type": "object", "required": ["prompt", "agents"], "properties": {
