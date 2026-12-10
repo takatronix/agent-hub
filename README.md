@@ -79,6 +79,8 @@ claude mcp add --scope user agent-hub \
 
 ツール（11）: `list_agents` / `dispatch` / `team` / `review_panel` / `parallel` / `get_run` / `wait_run` / `get_task_transcript` / `list_runs` / `recommend_agents` / `leaderboard`
 
+同じ 11 ツールは Hub 本体の **`POST /mcp`（Streamable HTTP）** でも出している。Grok の「Connect Apps → MCP サーバーを追加」のようなリモート MCP クライアントは、こちらに URL と `Authorization: Bearer <HUB_MCP_TOKEN>` ヘッダーでつなぐ。手順は [docs/mcp-and-cli.md](docs/mcp-and-cli.md#リモート-mcphttp--grok-など)。
+
 > SLAM のループクロージャが失敗する件、`review_panel` で claude-aspa1, codex-aspa1, kimi-aspa1 に解かせて相互レビューさせて。workdir は /home/aspa1/aspa-navigation。
 
 のように話しかければ、Claude Code が hub に run を組み立てて実行し、結果は UI に並ぶ。引数・返り値は [docs/mcp-and-cli.md](docs/mcp-and-cli.md)。
@@ -147,6 +149,7 @@ PYTHONPATH=. python3 -m unittest discover -s tests
 ## セキュリティ
 
 認証はトークンのみで TLS なし。**Tailscale などの閉じたネットワーク内で使う前提**。`HUB_TOKEN` 未設定で起動すると全 API が無認証になる（起動ログ `auth: OPEN`）。
+インターネットに出すのは `POST /mcp` だけにする（Tailscale Funnel のパス指定）。`HUB_MCP_TOKEN` は `/mcp` 以外では通らないので、漏れたらその 1 行を替えるだけでよい。
 Runner の `claude` 種別は既定で `--dangerously-skip-permissions`、`codex` は `workspace-write` sandbox で動く。信頼できる作業ディレクトリでだけ使うこと。
 
 ## 旧 agent-bus との関係

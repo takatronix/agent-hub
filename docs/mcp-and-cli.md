@@ -275,6 +275,47 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' '{"js
   | HUB_URL=http://127.0.0.1:8765 bin/hub-mcp
 ```
 
+## リモート MCP（HTTP）— Grok など
+
+Hub 本体が `POST /mcp` で同じ 11 ツールを **Streamable HTTP**（セッションなし・応答は JSON）で出す。stdio の `bin/hub-mcp` を立てられないクライアント（Grok の Connect Apps、ブラウザ上の AI など）はこちらにつなぐ。
+
+| | stdio（`bin/hub-mcp`） | HTTP（`POST /mcp`） |
+|---|---|---|
+| 認証 | `HUB_TOKEN` を env で | `Authorization: Bearer` に `HUB_TOKEN` か **`HUB_MCP_TOKEN`** |
+| 待つツール（`dispatch` / `review_panel` / `team` / `parallel` / `wait_run`）の上限 | `timeout` 引数どおり（既定 30〜60 分） | **`HUB_MCP_MAX_WAIT` 秒（既定 45）で打ち切る**。打ち切られた run は `status: "running"` と `hint` 付きで返るので、`wait_run` / `get_run(include_results=true)` で続きを取る |
+| `GET /mcp` / `DELETE /mcp` | — | 405（サーバー発のストリームもセッションも持たない） |
+| 通知（`notifications/initialized` など） | 返事なし | `202` 空ボディ |
+
+`HUB_MCP_TOKEN` は `/mcp` **だけ**で通る専用トークン。公開する口の鍵を Runner や UI の `HUB_TOKEN` と分けておき、漏れたらそれだけ替える。
+
+### 公開のしかた（Tailscale Funnel）
+
+Hub 全体を出さず、`/mcp` のパスだけを Funnel に載せる。443 は tailnet 内の Serve に使っているなら、Funnel 用のポート（8443 / 10000）にパスを足す:
+
+```bash
+tailscale funnel --bg --https=8443 --set-path /mcp http://127.0.0.1:8765/mcp
+tailscale funnel status          # https://<node>.<tailnet>.ts.net:8443/mcp (Funnel on) が見える
+```
+
+戻すときは `tailscale serve --https=8443 --set-path /mcp off`。
+
+### Grok（grok.com → 設定 → Connect Apps → MCP サーバーを追加）
+
+| 欄 | 入れる値 |
+|---|---|
+| 名前 | `agent-hub` |
+| サーバー URL | `https://<node>.<tailnet>.ts.net:8443/mcp` |
+| ヘッダー | Key `Authorization` / 値 `Bearer <HUB_MCP_TOKEN>` |
+
+保存後、Grok の会話で「agent-hub の list_agents で誰がいるか見て」などと頼むとツールが呼ばれる。run の URL（`HUB_PUBLIC_URL`）は tailnet 内の名前のままなので、Grok が示すリンクは自分の端末で開く。
+
+手で叩いて確かめる:
+
+```bash
+curl -s https://<node>.<tailnet>.ts.net:8443/mcp -H "Authorization: Bearer $HUB_MCP_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | head -c 300
+```
+
 ## hubctl
 
 インストール済みなら `hubctl`、checkout から直接なら `bin/hubctl` を使う。

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 from typing import Any, Callable
 
@@ -19,7 +20,13 @@ INSTRUCTIONS = (
 )
 
 
+_local = threading.local()  # per-thread HubClient override (the hub's own HTTP transport injects one)
+
+
 def _client() -> HubClient:
+    c = getattr(_local, "client", None)
+    if c is not None:
+        return c
     load_dotenv()
     return HubClient()
 
@@ -34,7 +41,7 @@ def _wait_run(c: HubClient, run_id: str, timeout: float) -> dict[str, Any]:
         run = c.get(f"/api/runs/{run_id}")["run"]
         if run["status"] != "running" or time.time() >= deadline:
             return run
-        time.sleep(5)
+        time.sleep(min(5.0, max(0.05, deadline - time.time())))
 
 
 def _run_summary(run: dict[str, Any]) -> dict[str, Any]:
@@ -174,13 +181,60 @@ TOOLS: list[tuple[str, str, dict[str, Any], Callable[[dict[str, Any]], Any]]] = 
 ]
 
 
+BY_NAME = {t[0]: t for t in TOOLS}
+WAITING_TOOLS = ("dispatch", "review_panel", "team", "parallel", "wait_run")
+RUNNING_HINT = "まだ実行中。続きは wait_run(run_id) か get_run(run_id, include_results=true) で取る"
+
+
+def handle(req: dict[str, Any], max_wait: float | None = None, client: HubClient | None = None) -> dict[str, Any] | None:
+    """Process one JSON-RPC message and return the response (None for notifications).
+
+    max_wait caps the blocking tools' `timeout` — the HTTP transport uses it because a remote client
+    (Grok など) gives up on a tool call long before the stdio default of 30 minutes. A capped run comes
+    back with status "running" plus a hint to poll it.
+    client, when given, replaces the env-configured HubClient for this call (the hub calls itself).
+    """
+    rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
+    if method == "initialize":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": params.get("protocolVersion", "2024-11-05"),
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "agent-hub", "version": "0.1.0"}, "instructions": INSTRUCTIONS}}
+    if rid is None:  # notifications (notifications/initialized, notifications/cancelled, ...) have no response
+        return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": [{"name": n, "description": d, "inputSchema": s} for n, d, s, _ in TOOLS]}}
+    if method == "tools/call":
+        name = params.get("name")
+        if name not in BY_NAME:
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown tool {name}"}}
+        args = dict(params.get("arguments") or {})
+        if max_wait is not None and name in WAITING_TOOLS:
+            try:
+                args["timeout"] = min(float(args.get("timeout") or max_wait), max_wait)
+            except (TypeError, ValueError):
+                args["timeout"] = max_wait
+        if client is not None:
+            _local.client = client
+        try:
+            out = BY_NAME[name][3](args)
+            if max_wait is not None and isinstance(out, dict) and out.get("status") == "running":
+                out["hint"] = RUNNING_HINT
+            return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=1)}]}}
+        except Exception as e:  # noqa: BLE001
+            return {"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}]}}
+        finally:
+            if client is not None:
+                _local.client = None
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown method {method}"}}
+
+
 def _send(msg: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
 
 def main() -> None:
-    by_name = {t[0]: t for t in TOOLS}
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -189,28 +243,9 @@ def main() -> None:
             req = json.loads(line)
         except json.JSONDecodeError:
             continue
-        rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
-        if method == "initialize":
-            _send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": params.get("protocolVersion", "2024-11-05"),
-                   "capabilities": {"tools": {}}, "serverInfo": {"name": "agent-hub", "version": "0.1.0"}, "instructions": INSTRUCTIONS}})
-        elif method == "notifications/initialized":
-            continue
-        elif method == "ping":
-            _send({"jsonrpc": "2.0", "id": rid, "result": {}})
-        elif method == "tools/list":
-            _send({"jsonrpc": "2.0", "id": rid, "result": {"tools": [{"name": n, "description": d, "inputSchema": s} for n, d, s, _ in TOOLS]}})
-        elif method == "tools/call":
-            name = params.get("name")
-            if name not in by_name:
-                _send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown tool {name}"}})
-                continue
-            try:
-                out = by_name[name][3](params.get("arguments") or {})
-                _send({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=1)}]}})
-            except Exception as e:  # noqa: BLE001
-                _send({"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}]}})
-        elif rid is not None:
-            _send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown method {method}"}})
+        res = handle(req)
+        if res is not None:
+            _send(res)
 
 
 if __name__ == "__main__":

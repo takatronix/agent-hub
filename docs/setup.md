@@ -76,6 +76,8 @@ curl -s -H "Authorization: Bearer <HUB_TOKEN>" http://<hub>:8765/api/agents
 | `HUB_PORT` | `8765` | ポート。`PORT` でも可（`PORT` が優先） |
 | `HUB_TOKEN` | なし（= 認証なし） | 書き込みトークン。Runner / hubctl / MCP / UI の操作が使う。未設定だと全リクエストが素通り |
 | `HUB_READ_TOKEN` | なし | 閲覧専用トークン。`GET` と `/api/stream` のみ許可。ブラウザで見せるだけの用途 |
+| `HUB_MCP_TOKEN` | なし | `POST /mcp`（リモート MCP。Grok など）だけで通る専用トークン。`HUB_TOKEN` でも `/mcp` は通るが、インターネットに出す口はこちらを使う。[mcp-and-cli](mcp-and-cli.md#リモート-mcphttp--grok-など) |
+| `HUB_MCP_MAX_WAIT` | `45` | `POST /mcp` で待つツール（`dispatch` など）を打ち切る秒数。リモートのクライアントが先にあきらめない長さにする |
 | `HUB_DATA_DIR` | `~/.agent-hub` | `hub.sqlite3`（+ `-wal` `-shm`）と `artifacts/` の置き場所。変えるなら**絶対パス** |
 | `HUB_LOG` | 未設定 | 何か値を入れるとアクセスログを stdout に出す |
 | `HUB_NTFY_URL` | 未設定（= 通知しない） | run の完了 / 失敗を [ntfy](https://ntfy.sh) にプッシュするトピック URL（例 `https://ntfy.sh/<秘密のトピック名>`）。§7 |
@@ -290,6 +292,8 @@ claude mcp add --scope user agent-hub \
 または `~/.claude.json` / プロジェクトの `.mcp.json` に [examples/claude-code-mcp.json](../examples/claude-code-mcp.json) の内容を追加（`command` は `bin/hub-mcp` の絶対パス、`HUB_URL` は自分の Hub に直す）。MCP サーバはリポジトリ直下の `.env` も読むので、そこに `HUB_URL` / `HUB_TOKEN` を書いておけば `-e` は不要。
 
 `hubctl` は `.env` の `HUB_URL` / `HUB_TOKEN` をそのまま使う: `bin/hubctl agents`。
+
+Grok のようにリモート MCP（HTTPS の URL）しか受け付けないクライアントは、Hub 本体の `POST /mcp` に `HUB_MCP_TOKEN` でつなぐ。公開のしかたと Grok の入力欄は [mcp-and-cli §リモート MCP](mcp-and-cli.md#リモート-mcphttp--grok-など)。
 
 ---
 
