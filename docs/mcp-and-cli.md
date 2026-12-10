@@ -290,21 +290,23 @@ Hub 本体が `POST /mcp` で同じ 11 ツールを **Streamable HTTP**（セッ
 
 ### 公開のしかた（Tailscale Funnel）
 
-Hub 全体を出さず、`/mcp` のパスだけを Funnel に載せる。443 は tailnet 内の Serve に使っているなら、Funnel 用のポート（8443 / 10000）にパスを足す:
+Hub 全体を出さず、`/mcp` のパスだけを Funnel に載せる。**Grok(xAI)の接続元は 443 番にしか届かない**（8443 / 10000 だと TLS の段階で失敗し、Hub に要求が 1 つも来ない）ので、`/mcp` は 443 に置く。Funnel はポート単位で公開になるため、443 で tailnet 向けに出していたもの（Hub の画面など）は別のポートへ移してから:
 
 ```bash
-tailscale funnel --bg --https=8443 --set-path /mcp http://127.0.0.1:8765/mcp
-tailscale funnel status          # https://<node>.<tailnet>.ts.net:8443/mcp (Funnel on) が見える
+tailscale serve --bg --https=9443 http://127.0.0.1:8765          # 画面は 9443（tailnet only）へ。HUB_PUBLIC_URL も :9443 に
+tailscale serve --https=443 --set-path / off                       # 443 から画面を外す（先に外す = 画面を公開しない）
+tailscale funnel --bg --https=443 --set-path /mcp http://127.0.0.1:8765/mcp
+tailscale funnel status          # https://<node>.<tailnet>.ts.net/mcp (Funnel on) と :9443 (tailnet only) が見える
 ```
 
-戻すときは `tailscale serve --https=8443 --set-path /mcp off`。
+戻すときは `tailscale funnel --https=443 off`。
 
 ### Grok（grok.com → 設定 → Connect Apps → MCP サーバーを追加）
 
 | 欄 | 入れる値 |
 |---|---|
 | 名前 | `agent-hub` |
-| サーバー URL | `https://<node>.<tailnet>.ts.net:8443/mcp` |
+| サーバー URL | `https://<node>.<tailnet>.ts.net/mcp`（443。ポート付きは届かない） |
 | ヘッダー | Key `Authorization` / 値 `Bearer <HUB_MCP_TOKEN>` |
 
 保存後、Grok の会話で「agent-hub の list_agents で誰がいるか見て」などと頼むとツールが呼ばれる。run の URL（`HUB_PUBLIC_URL`）は tailnet 内の名前のままなので、Grok が示すリンクは自分の端末で開く。
@@ -312,7 +314,7 @@ tailscale funnel status          # https://<node>.<tailnet>.ts.net:8443/mcp (Fun
 手で叩いて確かめる:
 
 ```bash
-curl -s https://<node>.<tailnet>.ts.net:8443/mcp -H "Authorization: Bearer $HUB_MCP_TOKEN" \
+curl -s https://<node>.<tailnet>.ts.net/mcp -H "Authorization: Bearer $HUB_MCP_TOKEN" \
   -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | head -c 300
 ```
 
