@@ -598,7 +598,15 @@ def run_kimi(prompt: str, workdir: str | None, cfg: dict[str, Any], res: Adapter
 # lines: system(init) / user / thinking(delta|completed) / assistant / tool_call(started|completed) / retry / result
 # ---------------------------------------------------------------------------
 GROK_STRICT_PROFILES = ("strict", "minimal")  # sandbox profiles that cannot read outside the working folder
-GROK_LIMIT_RE = re.compile(r"rate.?limit|too many requests|\b429\b|usage limit|quota|limit reached", re.I)
+# a used-up plan was never seen for real; these are the words the grok binary holds (and HTTP 429 / 402)
+GROK_LIMIT_RE = re.compile(r"usage[- ]exhausted|usage limit|rate.?limit|too many requests|quota exceeded|payment required"
+                           r"|out of (?:usage|credits)|limit reached|\b(?:429|402)\b", re.I)
+GROK_NOT_LIMIT = ("max-turns", "Concurrent subagent", "Image limit")  # the CLI's own counts, not the plan
+
+
+def grok_is_limit(message: Any) -> bool:
+    m = str(message or "")
+    return bool(GROK_LIMIT_RE.search(m)) and not any(w in m for w in GROK_NOT_LIMIT)
 
 
 def grok_model_args(cfg: dict[str, Any]) -> list[str]:
@@ -780,7 +788,7 @@ def _grok_events(proc: subprocess.Popen, res: AdapterResult) -> Iterator[dict[st
                        "data": {"name": name, "tool_use_id": ev.get("call_id"), "is_error": result is not None and not ok}}
         elif t == "retry":  # the CLI is waiting to retry a request (rate limit, server error)
             yield {"role": "system", "content": "retry: " + json.dumps({k: v for k, v in ev.items() if k not in ("type", "session_id")}, ensure_ascii=False)[:1000],
-                   "data": {"retry": True, "limit": bool(GROK_LIMIT_RE.search(line))}}
+                   "data": {"retry": True, "limit": grok_is_limit(line)}}
         elif t == "result":
             text = ev.get("result") or ""
             usage = ev.get("usage") or {}
@@ -789,7 +797,7 @@ def _grok_events(proc: subprocess.Popen, res: AdapterResult) -> Iterator[dict[st
             data = {**res.usage, "is_error": bool(ev.get("is_error")), "subtype": ev.get("subtype")}
             if ev.get("is_error"):
                 failed = text or str(ev.get("subtype") or "error")
-                if GROK_LIMIT_RE.search(failed):
+                if grok_is_limit(failed):
                     res.usage["limit"] = data["limit"] = True
                 yield {"role": "stderr", "content": f"grok: {failed}"[:4000], "data": data}
             else:
@@ -806,7 +814,7 @@ def _grok_events(proc: subprocess.Popen, res: AdapterResult) -> Iterator[dict[st
         res.final = last_text
     if errs:
         tail = "\n".join(errs[-60:])
-        if not res.final and GROK_LIMIT_RE.search(tail):
+        if not res.final and grok_is_limit(tail):
             res.usage = {**res.usage, "limit": True}
         yield {"role": "stderr", "content": tail, "data": {}}
 

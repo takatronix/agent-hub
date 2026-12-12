@@ -306,7 +306,7 @@ grok --prompt-file TMPFILE --verbatim --output-format stream-json
 - **頭なしの実行は許可を尋ねられない**。許可のフラグが無いとツール呼び出しは全部断られる（`permission required: ... was not run, as a headless run cannot ask for approval`）。そのため既定で `--always-approve` を付け、代わりに **`--sandbox strict`** で囲う。
 - CLI は **自分のプロセスグループ**で起動し、取り消し（Hub 側で cancel）はグループごと SIGTERM → `kill_grace` 秒後に SIGKILL。sandbox 付きだと Runner の子は起動役の `bwrap` で、エージェント本体は孫になって生き残る（子だけ kill しても作業を続け、出力も閉じない）ため。
 - 最終回答は **最後の assistant メッセージ**。CLI の `result.result` はそのターンの全メッセージを区切りなしで連結したものなので使わない。
-- `result` が `is_error: true` のとき、CLI は exit 0 でも task は失敗にする（exit code 1 に読み替え）。本文か `retry` 行が上限らしい言葉（rate limit / 429 / usage limit / quota）を含むと `usage.limit: true` が付く。**本物の上限に当てては確かめていない**（見分けは言葉の一致だけ）。
+- `result` が `is_error: true` のとき、CLI は exit 0 でも task は失敗にする（exit code 1 に読み替え）。本文か `retry` 行が上限らしい言葉（usage limit / usage-exhausted / rate limit / quota exceeded / payment required / 429 / 402）を含むと `usage.limit: true` が付く。**本物の上限に当てては確かめていない**（見分けは言葉の一致だけ）。
 
 | キー | 型 | 既定値 | 説明 |
 |---|---|---|---|

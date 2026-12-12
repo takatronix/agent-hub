@@ -13,7 +13,7 @@ import time
 import unittest
 from pathlib import Path
 
-from agent_hub.adapters import (ADAPTERS, AdapterResult, grok_model_args, grok_permission_args,
+from agent_hub.adapters import (ADAPTERS, AdapterResult, grok_is_limit, grok_model_args, grok_permission_args,
                                 grok_remote_refusal, run_grok)
 
 FAKE_GROK = r'''#!%(python)s
@@ -76,6 +76,13 @@ class GrokArgsTest(unittest.TestCase):
         self.assertEqual(grok_permission_args({"sandbox": False}), ["--always-approve"])
         self.assertEqual(grok_permission_args({"permission_mode": "plan"}), ["--permission-mode", "plan", "--sandbox", "strict"])
         self.assertEqual(grok_permission_args({"always_approve": False, "sandbox": "read-only"}), ["--sandbox", "read-only"])
+
+    def test_limit_words(self):
+        for text in ("subscription:free-usage-exhausted", "API rate limit", "Quota exceeded", "payment required",
+                     "HTTP 429 Too Many Requests", "status 402", "You've hit your usage limit"):
+            self.assertTrue(grok_is_limit(text), text)
+        for text in ("", None, "file not found", "max-turns limit reached", "Image limit reached", "port 4290"):
+            self.assertFalse(grok_is_limit(text), text)
 
     def test_registered(self):
         self.assertIs(ADAPTERS["grok"], run_grok)
