@@ -36,12 +36,40 @@ def _env(extra: dict[str, str] | None) -> dict[str, str]:
     return env
 
 
-def _spawn(cmd: list[str], workdir: str | None, env: dict[str, str], stdin_text: str | None = None) -> subprocess.Popen:
+def _spawn(cmd: list[str], workdir: str | None, env: dict[str, str], stdin_text: str | None = None,
+           new_session: bool = False) -> subprocess.Popen:
     return subprocess.Popen(
         cmd, cwd=workdir or None, env=env, text=True, encoding="utf-8", errors="replace",
         stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=1,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=1, start_new_session=new_session,
     )
+
+
+class GroupKill:
+    """Stands in for a Popen as AdapterResult.proc when the CLI re-parents itself.
+
+    Grok Build under a sandbox profile starts through bwrap: the Popen is bwrap, the agent is a
+    grandchild that survives `Popen.kill()` and keeps working (and holds stdout open). The CLI is
+    therefore spawned as its own process group, and kill() signals the whole group: SIGTERM first, so
+    the agent stops the commands it started, then SIGKILL after `grace` seconds.
+    """
+
+    def __init__(self, proc: subprocess.Popen, grace: float = 5.0) -> None:
+        self.proc, self.grace, self.pid = proc, grace, proc.pid
+
+    def _signal(self, sig: int) -> None:
+        try:
+            os.killpg(self.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def kill(self) -> None:
+        import signal
+        import threading
+        self._signal(signal.SIGTERM)
+        timer = threading.Timer(self.grace, self._signal, args=(signal.SIGKILL,))
+        timer.daemon = True
+        timer.start()
 
 
 def _pump_stderr(proc: subprocess.Popen, sink: list[str]) -> None:
@@ -677,8 +705,8 @@ def run_grok(prompt: str, workdir: str | None, cfg: dict[str, Any], res: Adapter
         env = _env(cfg.get("env"))
         if cfg.get("sandbox", "strict") in GROK_STRICT_PROFILES and "GIT_CONFIG_GLOBAL" not in (cfg.get("env") or {}):
             env["GIT_CONFIG_GLOBAL"] = os.devnull  # ~/.gitconfig is unreadable there and git would die on it
-        proc = _spawn(cmd, workdir, env)
-        res.proc = proc
+        proc = _spawn(cmd, workdir, env, new_session=True)
+        res.proc = GroupKill(proc, float(cfg.get("kill_grace", 5)))
         yield {"role": "system", "content": f"$ {shlex.join(cmd)}", "data": {"cwd": workdir}}
         yield from _grok_events(proc, res)
     finally:

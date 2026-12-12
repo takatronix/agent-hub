@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -172,6 +173,40 @@ class GrokRunTest(unittest.TestCase):
         self.assertEqual(res.final, "")
         self.assertEqual(msgs[-1]["role"], "stderr")
         self.assertIn("not signed in", msgs[-1]["content"])
+
+
+class GrokCancelTest(unittest.TestCase):
+    """The runner cancels with res.proc.kill(). Under a sandbox the Popen is only a launcher (bwrap) and
+    the agent is a re-parented grandchild, so the kill must reach the whole process group."""
+
+    def test_kill_reaches_a_reparented_grandchild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pidfile = root / "agent.pid"
+            fake = root / "grok"
+            # launcher: starts the "agent" in the background (same process group, inherits stdout) and waits
+            fake.write_text(f"""#!/bin/sh
+( echo $$ > /dev/null; sh -c 'echo $$ > {pidfile}; echo "{{\\"type\\":\\"system\\",\\"subtype\\":\\"init\\",\\"session_id\\":\\"s\\",\\"model\\":\\"m\\"}}"; exec sleep 60' ) &
+wait
+""", encoding="utf-8")
+            fake.chmod(0o755)
+            res = AdapterResult()
+            gen = run_grok("x", str(root), {"bin": str(fake), "kill_grace": 1}, res)
+            started = time.time()
+            roles = []
+            for m in gen:
+                roles.append(m["role"])
+                if len(roles) == 2:  # "$ cmd" and the init line: the agent is up
+                    agent = int(pidfile.read_text())
+                    os.kill(res.proc.pid, 9)  # what Popen.kill() did: only the launcher dies
+                    time.sleep(0.3)
+                    os.kill(agent, 0)  # ... and the agent is still alive (raises if not)
+                    res.proc.kill()
+            self.assertLess(time.time() - started, 20, "the stream must end when the group is killed")
+            time.sleep(0.2)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(agent, 0)
+            self.assertEqual(res.final, "")
 
 
 class GrokRemoteGuardTest(unittest.TestCase):

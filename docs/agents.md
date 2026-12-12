@@ -304,6 +304,7 @@ grok --prompt-file TMPFILE --verbatim --output-format stream-json
 
 - プロンプトは一時ファイル（0600、終了時に削除）で渡し、`--verbatim` を付ける。付けないと `/` で始まるプロンプトが slash command として実行される（`Unknown command: /tmp`）。
 - **頭なしの実行は許可を尋ねられない**。許可のフラグが無いとツール呼び出しは全部断られる（`permission required: ... was not run, as a headless run cannot ask for approval`）。そのため既定で `--always-approve` を付け、代わりに **`--sandbox strict`** で囲う。
+- CLI は **自分のプロセスグループ**で起動し、取り消し（Hub 側で cancel）はグループごと SIGTERM → `kill_grace` 秒後に SIGKILL。sandbox 付きだと Runner の子は起動役の `bwrap` で、エージェント本体は孫になって生き残る（子だけ kill しても作業を続け、出力も閉じない）ため。
 - 最終回答は **最後の assistant メッセージ**。CLI の `result.result` はそのターンの全メッセージを区切りなしで連結したものなので使わない。
 - `result` が `is_error: true` のとき、CLI は exit 0 でも task は失敗にする（exit code 1 に読み替え）。本文か `retry` 行が上限らしい言葉（rate limit / 429 / usage limit / quota）を含むと `usage.limit: true` が付く。**本物の上限に当てては確かめていない**（見分けは言葉の一致だけ）。
 
@@ -318,6 +319,7 @@ grok --prompt-file TMPFILE --verbatim --output-format stream-json
 | `allow_remotes` | array<string> | `[]` | 作業フォルダが git の remote を持つとき、通してよい remote URL の正規表現（下記）。`["*"]` で全部通す |
 | `memory` | boolean | `false` | false のとき `--no-memory`（セッションをまたぐ記憶を切る。別プロジェクトの文面が混ざらないように） |
 | `max_turns` | number | なし | `--max-turns` |
+| `kill_grace` | number | `5` | 取り消しのとき、プロセスグループへ SIGTERM を送ってから SIGKILL までの秒数 |
 | `args` | array<string> | `[]` | 末尾に追加（例: `["--disable-web-search"]`） |
 | `env` | object | `{}` | CLI 用の環境変数 |
 
