@@ -177,9 +177,9 @@ class AgentWorker(threading.Thread):
         meta = {"exit_code": res.exit_code, "session_id": res.session_id, "usage": res.usage,
                 "duration_s": round(time.time() - started, 1), "host": self.host, "kind": self.kind}
         if res.exit_code not in (0, None) and not res.final:
-            self._finish(task["id"], "failed", error=f"exit code {res.exit_code}", meta=meta)
+            self._finish(task["id"], "failed", error=res.error or f"exit code {res.exit_code}", meta=meta)
         elif not res.final:
-            self._finish(task["id"], "failed", error="agent produced no final answer", meta=meta)
+            self._finish(task["id"], "failed", error=res.error or "agent produced no final answer", meta=meta)
         else:
             self._finish(task["id"], "done", result=res.final, meta=meta)
         log(f"[{self.name_}] task {task['id']} finished exit={res.exit_code} in {meta['duration_s']}s")

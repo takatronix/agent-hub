@@ -164,6 +164,8 @@ class GrokRunTest(unittest.TestCase):
         self.assertEqual(res.final, "")
         self.assertEqual(res.exit_code, 1)  # the CLI exits 0 even then; the runner must see a failure
         self.assertTrue(res.usage.get("limit"))
+        self.assertIn("上限", res.error)
+        self.assertIn("usage limit", res.error)
         retry = [m for m in msgs if m["data"].get("retry")]
         self.assertEqual(len(retry), 1)
         self.assertTrue(retry[0]["data"]["limit"])
@@ -275,6 +277,7 @@ class GrokRemoteGuardTest(unittest.TestCase):
         self.assertEqual(res.exit_code, 2)
         self.assertEqual(res.final, "")
         self.assertIsNone(res.proc)
+        self.assertIn("allow_remotes", res.error)  # the runner reports this instead of "exit code 2"
 
 
 if __name__ == "__main__":

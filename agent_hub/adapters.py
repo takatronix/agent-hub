@@ -27,6 +27,7 @@ class AdapterResult:
         self.usage: dict[str, Any] = {}
         self.proc: Any = None  # subprocess.Popen when the adapter spawned one (for cancellation)
         self.cancelled: bool = False
+        self.error: str = ""  # why the task failed, in words; the runner reports it instead of a bare "exit code N"
 
 
 def _env(extra: dict[str, str] | None) -> dict[str, str]:
@@ -691,6 +692,7 @@ def run_grok(prompt: str, workdir: str | None, cfg: dict[str, Any], res: Adapter
     if refusal:
         yield {"role": "stderr", "content": refusal, "data": {"refused": "allow_remotes"}}
         res.exit_code = 2
+        res.error = refusal
         return
     # the prompt goes through a file (no argv length limit, a leading "-" is not a flag) with --verbatim:
     # without it a prompt that starts with "/" is run as a slash command ("Unknown command: /tmp")
@@ -808,6 +810,7 @@ def _grok_events(proc: subprocess.Popen, res: AdapterResult) -> Iterator[dict[st
     proc.stdout.close()
     if failed:
         res.final = ""
+        res.error = ("grok: 上限のようです — " if res.usage.get("limit") else "grok: ") + failed[:500]
         if res.exit_code == 0:
             res.exit_code = 1
     elif not res.final:

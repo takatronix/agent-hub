@@ -340,7 +340,7 @@ grok --prompt-file TMPFILE --verbatim --output-format stream-json
 
 Grok Build は読んだ内容を xAI に送る。サインインしているのが個人のアカウントなら、**会社や顧客のリポジトリを送ってよいかは別に決めること**なので、既定は「送らない」側に倒してある:
 
-- 作業フォルダ（未指定なら Runner のカレント）が **git のリポジトリで remote を持つ** → remote の URL が **全部** `allow_remotes` のどれかに一致（`re.search`）しない限り、**CLI を起動せずに** task を失敗にする（transcript に理由、exit code 2）。
+- 作業フォルダ（未指定なら Runner のカレント）が **git のリポジトリで remote を持つ** → remote の URL が **全部** `allow_remotes` のどれかに一致（`re.search`）しない限り、**CLI を起動せずに** task を失敗にする（task の error と transcript に理由、exit code 2）。
 - git のリポジトリでないフォルダ、remote の無いリポジトリは通る。
 
 ```json
@@ -438,6 +438,7 @@ Runner は終了時に task の `meta` へ `exit_code` / `session_id` / `usage` 
 - final answer がなく、exit code が非 0 なら `exit code N` で failed
 - final answer がなく、exit code が 0 または不明なら `agent produced no final answer` で failed
 - final answer があれば、exit code が非 0 でも done
+- アダプタが理由を言葉で持っているとき（`grok` の `allow_remotes` での拒否・上限など）は、`exit code N` / `agent produced no final answer` の代わりにその文が task の error になる
 - Hub 側で task が `running` 以外になると、Runner は最大約 10 秒後にキャンセルを検出し、起動済みサブプロセスを kill する（finish は送らない）
 
 メッセージ送信が一時的に失敗した場合、そのバッチは再送されない。一方、finish は Hub 再起動を想定して最大 60 回・約 10 分間再試行する。
