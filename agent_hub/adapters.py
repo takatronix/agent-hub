@@ -665,13 +665,18 @@ def grok_remote_refusal(folder: str, cfg: dict[str, Any]) -> str:
 
     Grok Build sends what it reads to xAI under a personal account, so a repository with a remote is
     refused unless every remote URL matches one of cfg.allow_remotes (regexes, re.search; "*" = any).
-    A folder that is not a git repository, or a repository without remotes, is allowed.
+    A folder that is not a git repository, or a repository without remotes, is allowed, except the
+    home folder and anything above it.
     """
     allow = cfg.get("allow_remotes") or []
     if isinstance(allow, str):
         allow = [allow]
     if "*" in allow:
         return ""
+    real, home = os.path.realpath(folder), os.path.realpath(os.path.expanduser("~"))
+    if home == real or home.startswith(real.rstrip(os.sep) + os.sep):
+        # the home folder (or above it) holds every repository and the keys: no sandbox profile narrows that
+        return f"grok: {folder} はホーム（またはその上）なので Grok Build の作業フォルダにしません（プロジェクトのフォルダを workdir に指定してください）"
     for url in git_remotes(folder):
         ok = False
         for pat in allow:

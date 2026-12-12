@@ -260,6 +260,13 @@ class GrokRemoteGuardTest(unittest.TestCase):
         self.assertNotEqual(grok_remote_refusal(d, {"allow_remotes": [r"github\.com[:/]other/"]}), "")
         self.assertEqual(grok_remote_refusal(d, {"allow_remotes": ["*"]}), "")
 
+    def test_home_and_above_are_refused(self):
+        home = os.path.expanduser("~")
+        for d in (home, os.path.dirname(home), "/"):
+            self.assertIn("ホーム", grok_remote_refusal(d, {}), d)
+            self.assertIn("ホーム", grok_remote_refusal(d, {"allow_remotes": ["github"]}), d)
+            self.assertEqual(grok_remote_refusal(d, {"allow_remotes": ["*"]}), "")
+
     def test_every_remote_must_match(self):
         d = self._repo("mixed", "https://github.com/me/tool.git", "https://github.com/some-company/tool.git")
         self.assertIn("some-company", grok_remote_refusal(d, {"allow_remotes": [r"github\.com[:/]me/"]}))
