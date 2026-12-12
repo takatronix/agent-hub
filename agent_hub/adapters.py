@@ -565,6 +565,223 @@ def run_kimi(prompt: str, workdir: str | None, cfg: dict[str, Any], res: Adapter
         yield {"role": "stderr", "content": "\n".join(errs[-60:]), "data": {}}
 
 
+# ---------------------------------------------------------------------------
+# grok --prompt-file F --output-format stream-json  (xAI Grok Build CLI)
+# lines: system(init) / user / thinking(delta|completed) / assistant / tool_call(started|completed) / retry / result
+# ---------------------------------------------------------------------------
+GROK_STRICT_PROFILES = ("strict", "minimal")  # sandbox profiles that cannot read outside the working folder
+GROK_LIMIT_RE = re.compile(r"rate.?limit|too many requests|\b429\b|usage limit|quota|limit reached", re.I)
+
+
+def grok_model_args(cfg: dict[str, Any]) -> list[str]:
+    """`-m` / `--reasoning-effort` flags. cfg.model may carry an effort suffix like codex: "grok-4.7@high"."""
+    model = str(cfg.get("model") or "").strip()
+    effort = str(cfg.get("reasoning_effort") or "").strip()
+    if "@" in model:
+        model, _, suffix = model.partition("@")
+        effort = suffix.strip() or effort
+    args: list[str] = []
+    if model:
+        args += ["-m", model]
+    if effort:
+        args += ["--reasoning-effort", effort]
+    return args
+
+
+def grok_permission_args(cfg: dict[str, Any]) -> list[str]:
+    """Approval + sandbox flags.
+
+    A headless run cannot ask, so without an approval flag every tool call is refused. Default:
+    `--always-approve` inside `--sandbox strict` (reads and writes only the working folder, no child
+    network). cfg.permission_mode replaces --always-approve; cfg.sandbox picks another profile
+    ("workspace", "read-only", a custom one) and "" / "off" / false drops the flag.
+    """
+    args: list[str] = []
+    if cfg.get("permission_mode"):
+        args += ["--permission-mode", str(cfg["permission_mode"])]
+    elif cfg.get("always_approve", True):
+        args += ["--always-approve"]
+    sandbox = cfg.get("sandbox", "strict")
+    if sandbox and sandbox != "off":
+        args += ["--sandbox", str(sandbox)]
+    return args
+
+
+def git_remotes(folder: str) -> list[str]:
+    """URLs of the git remotes of the repository that holds `folder` ([] when it is not a repository)."""
+    try:
+        out = subprocess.run(["git", "-C", folder, "remote", "-v"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if out.returncode != 0:
+        return []
+    urls: list[str] = []
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] not in urls:
+            urls.append(parts[1])
+    return urls
+
+
+def grok_remote_refusal(folder: str, cfg: dict[str, Any]) -> str:
+    """Why this folder must not go to Grok Build ("" = fine).
+
+    Grok Build sends what it reads to xAI under a personal account, so a repository with a remote is
+    refused unless every remote URL matches one of cfg.allow_remotes (regexes, re.search; "*" = any).
+    A folder that is not a git repository, or a repository without remotes, is allowed.
+    """
+    allow = cfg.get("allow_remotes") or []
+    if isinstance(allow, str):
+        allow = [allow]
+    if "*" in allow:
+        return ""
+    for url in git_remotes(folder):
+        ok = False
+        for pat in allow:
+            try:
+                ok = bool(re.search(pat, url))
+            except re.error:
+                ok = pat in url
+            if ok:
+                break
+        if not ok:
+            return (f"grok: {folder} は remote {url} を持つリポジトリで、allow_remotes に無いので Grok Build に送りません"
+                    "（runner.json のこのエージェントの allow_remotes に正規表現を足すと通ります）")
+    return ""
+
+
+def run_grok(prompt: str, workdir: str | None, cfg: dict[str, Any], res: AdapterResult) -> Iterator[dict[str, Any]]:
+    refusal = grok_remote_refusal(workdir or os.getcwd(), cfg)
+    if refusal:
+        yield {"role": "stderr", "content": refusal, "data": {"refused": "allow_remotes"}}
+        res.exit_code = 2
+        return
+    # the prompt goes through a file: no argv length limit, and a leading "/" or "-" is not read as a command / flag
+    fd, prompt_path = tempfile.mkstemp(prefix="hub-grok-", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(prompt)
+    try:
+        cmd = [cfg.get("bin", "grok"), "--prompt-file", prompt_path, "--output-format", "stream-json"]
+        cmd += grok_model_args(cfg)
+        cmd += grok_permission_args(cfg)
+        if workdir:
+            cmd += ["--cwd", workdir]
+        if cfg.get("resume"):
+            cmd += ["--resume", cfg["resume"]]
+        if not cfg.get("memory", False):  # cross-session memory would carry one project's text into another
+            cmd += ["--no-memory"]
+        if cfg.get("max_turns"):
+            cmd += ["--max-turns", str(cfg["max_turns"])]
+        cmd += list(cfg.get("args") or [])
+        env = _env(cfg.get("env"))
+        if cfg.get("sandbox", "strict") in GROK_STRICT_PROFILES and "GIT_CONFIG_GLOBAL" not in (cfg.get("env") or {}):
+            env["GIT_CONFIG_GLOBAL"] = os.devnull  # ~/.gitconfig is unreadable there and git would die on it
+        proc = _spawn(cmd, workdir, env)
+        res.proc = proc
+        yield {"role": "system", "content": f"$ {shlex.join(cmd)}", "data": {"cwd": workdir}}
+        yield from _grok_events(proc, res)
+    finally:
+        try:
+            os.unlink(prompt_path)
+        except OSError:
+            pass
+
+
+def _grok_tool(call: Any) -> tuple[str, Any, Any]:
+    """(name, args, result) of a stream-json tool_call: {"function": {name, arguments, result}} or {"<x>ToolCall": {args, result}}."""
+    if not isinstance(call, dict):
+        return "tool", None, None
+    key = next((k for k, v in call.items() if isinstance(v, dict)), None)
+    if key is None:
+        return "tool", None, None
+    body = call[key]
+    if key == "function":
+        args = body.get("arguments")
+        return str(body.get("name") or "tool"), loads_safe(args) if isinstance(args, str) else args, body.get("result")
+    name = "Bash" if key == "shellToolCall" else (key[:-8] if key.endswith("ToolCall") else key)
+    return name, body.get("args"), body.get("result")
+
+
+def _grok_events(proc: subprocess.Popen, res: AdapterResult) -> Iterator[dict[str, Any]]:
+    assert proc.stdout
+    errs: list[str] = []
+    _pump_stderr(proc, errs)
+    last_text = ""
+    thinking: list[str] = []
+    failed = ""
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            yield {"role": "stderr", "content": line, "data": {}}
+            continue
+        if not isinstance(ev, dict):
+            continue
+        t = ev.get("type")
+        res.session_id = ev.get("session_id") or res.session_id
+        if t == "system":
+            if ev.get("subtype") == "init":
+                yield {"role": "system", "content": f"session {ev.get('session_id','')} model={ev.get('model','')}",
+                       "data": {k: ev.get(k) for k in ("model", "cwd", "permissionMode", "apiKeySource") if k in ev}}
+        elif t == "thinking":
+            if ev.get("subtype") == "delta" and ev.get("text"):
+                thinking.append(ev["text"])
+            elif ev.get("subtype") == "completed" and thinking:
+                yield {"role": "thinking", "content": "".join(thinking), "data": {}}
+                thinking = []
+        elif t == "assistant":
+            for block in (ev.get("message") or {}).get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
+                    last_text = block["text"]
+                    yield {"role": "assistant", "content": block["text"], "data": {}}
+        elif t == "tool_call":
+            name, args, result = _grok_tool(ev.get("tool_call"))
+            if ev.get("subtype") == "started":
+                yield {"role": "tool_use", "content": _tool_summary(name, args), "data": {"name": name, "input": args, "id": ev.get("call_id")}}
+            elif ev.get("subtype") == "completed":
+                ok = isinstance(result, dict) and "success" in result
+                body = result.get("success") if ok else result
+                text = body.get("stdout") if isinstance(body, dict) and isinstance(body.get("stdout"), str) else None
+                if text is None:
+                    text = json.dumps(body, ensure_ascii=False) if body is not None else ""
+                yield {"role": "tool_result", "content": text[-8000:],
+                       "data": {"name": name, "tool_use_id": ev.get("call_id"), "is_error": result is not None and not ok}}
+        elif t == "retry":  # the CLI is waiting to retry a request (rate limit, server error)
+            yield {"role": "system", "content": "retry: " + json.dumps({k: v for k, v in ev.items() if k not in ("type", "session_id")}, ensure_ascii=False)[:1000],
+                   "data": {"retry": True, "limit": bool(GROK_LIMIT_RE.search(line))}}
+        elif t == "result":
+            text = ev.get("result") or ""
+            usage = ev.get("usage") or {}
+            res.usage = {**{k: ev.get(k) for k in ("duration_ms", "num_turns", "request_id") if k in ev},
+                         "usage": usage, "billing": "subscription"}
+            data = {**res.usage, "is_error": bool(ev.get("is_error")), "subtype": ev.get("subtype")}
+            if ev.get("is_error"):
+                failed = text or str(ev.get("subtype") or "error")
+                if GROK_LIMIT_RE.search(failed):
+                    res.usage["limit"] = data["limit"] = True
+                yield {"role": "stderr", "content": f"grok: {failed}"[:4000], "data": data}
+            else:
+                # `result` glues every assistant message of the turn together; the answer is the last one
+                res.final = last_text or text
+                yield {"role": "result", "content": "", "data": data}
+    res.exit_code = proc.wait()
+    proc.stdout.close()
+    if failed:
+        res.final = ""
+        if res.exit_code == 0:
+            res.exit_code = 1
+    elif not res.final:
+        res.final = last_text
+    if errs:
+        tail = "\n".join(errs[-60:])
+        if not res.final and GROK_LIMIT_RE.search(tail):
+            res.usage = {**res.usage, "limit": True}
+        yield {"role": "stderr", "content": tail, "data": {}}
+
+
 def loads_safe(text: str) -> Any:
     try:
         return json.loads(text)
@@ -572,7 +789,7 @@ def loads_safe(text: str) -> Any:
         return text
 
 
-ADAPTERS = {"claude": run_claude, "cursor": run_cursor, "codex": run_codex, "kimi": run_kimi, "command": run_command, "api": run_api, "fake": run_fake}
+ADAPTERS = {"claude": run_claude, "cursor": run_cursor, "codex": run_codex, "kimi": run_kimi, "grok": run_grok, "command": run_command, "api": run_api, "fake": run_fake}
 
 
 def _tool_summary(name: Any, inp: Any) -> str:
