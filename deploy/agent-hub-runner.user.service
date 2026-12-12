@@ -1,0 +1,18 @@
+# systemd の user unit 版（sudo 不要）。置き場所: ~/.config/systemd/user/agent-hub-runner.service
+#   systemctl --user daemon-reload && systemctl --user enable --now agent-hub-runner
+#   journalctl --user -u agent-hub-runner -f
+# ログアウト後も動かすには一度だけ: loginctl enable-linger $USER
+[Unit]
+Description=agent-hub runner (user unit: executes claude / codex / kimi / grok tasks on this machine)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/agent-hub
+Environment=PATH=%h/.local/bin:%h/.npm-global/bin:%h/.grok/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/agent-hub/bin/hub-runner -c %h/.agent-hub/runner.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

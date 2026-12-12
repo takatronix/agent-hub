@@ -11,7 +11,7 @@ Runner は各マシンで常駐し、Hub から自分宛の task を long-poll �
 - [設定ファイルの選択と優先順位](#設定ファイルの選択と優先順位)
 - [`runner.json` トップレベルの全キー](#runnerjson-トップレベルの全キー)
 - [エージェント共通キー](#エージェント共通キー)
-- [アダプタ一覧](#アダプタ一覧) — [claude](#claude) / [codex](#codex) / [api](#api) / [command](#command) / [kimi](#kimi) / [cursor](#cursor) / [fake](#fake)
+- [アダプタ一覧](#アダプタ一覧) — [claude](#claude) / [codex](#codex) / [api](#api) / [command](#command) / [kimi](#kimi) / [cursor](#cursor) / [grok](#grok) / [fake](#fake)
 - [fake で配線を確認する](#fake-で配線を確認する)
 - [実行結果と失敗判定](#実行結果と失敗判定)
 - [`examples/runner.json` の方針](#examplesrunnerjson-の方針)
@@ -51,7 +51,7 @@ HUB_URL=http://127.0.0.1:8765 HUB_TOKEN=change-me-write-token \
   bin/hub-runner --agent fake-a=fake --agent fake-b=fake
 ```
 
-`deploy/install-runner.sh` は `claude` / `codex` / `kimi` / `cursor-agent` を検出して `~/.agent-hub/runner.json` を自動生成する（`api` 種別は手で足す）。手順は [setup §3](setup.md#3-runner-を入れる)。
+`deploy/install-runner.sh` は `claude` / `codex` / `kimi` / `cursor-agent` を検出して `~/.agent-hub/runner.json` を自動生成する（`api` と `grok` 種別は手で足す）。手順は [setup §3](setup.md#3-runner-を入れる)。
 
 ## `runner.json` トップレベルの全キー
 
@@ -81,14 +81,14 @@ HUB_URL=http://127.0.0.1:8765 HUB_TOKEN=change-me-write-token \
 | キー | 型 | 既定値 | 対象・説明 |
 |---|---|---|---|
 | `name` | string | なし（必須） | Hub 上の一意な宛先名。Runner は起動時に検証しないため、**Hub 全体で重複させない** |
-| `kind` | string | `command` | `claude` / `codex` / `api` / `command` / `kimi` / `cursor` / `fake` のいずれか。未知の値は task 実行時に失敗する |
+| `kind` | string | `command` | `claude` / `codex` / `api` / `command` / `kimi` / `cursor` / `grok` / `fake` のいずれか。未知の値は task 実行時に失敗する |
 | `description` | string | なし | heartbeat の `meta` に載る、人向けの説明。実行内容には影響しない |
-| `model` | string | アダプタ依存 | `claude` / `codex` / `api` / `kimi` / `cursor` のモデル指定。heartbeat の `meta` にも載り、UI の配役プロフィールに使われる。`codex` は未指定でも `~/.codex/config.toml` の既定モデルを検出して `meta.model` に載せる（`meta.model_source: "cli-config"`） |
-| `env` | object<string,string> | `{}` | `claude` / `codex` / `command` / `kimi` / `cursor` のサブプロセスへ追加する環境変数。値の `$VAR` と `~` を展開する。`api` はこのキーを使わない |
-| `bin` | string | アダプタ依存 | `claude` / `codex` / `kimi` / `cursor` が起動する実行ファイル（PATH に無いときはフルパス） |
-| `args` | array<string> | `[]` | 上記 4 種の専用 CLI アダプタで、Runner が生成した引数の後ろへ追加する引数。`command` では `command` 配列に直接書く |
+| `model` | string | アダプタ依存 | `claude` / `codex` / `api` / `kimi` / `cursor` / `grok` のモデル指定。heartbeat の `meta` にも載り、UI の配役プロフィールに使われる。`codex` は未指定でも `~/.codex/config.toml` の既定モデルを検出して `meta.model` に載せる（`meta.model_source: "cli-config"`） |
+| `env` | object<string,string> | `{}` | `claude` / `codex` / `command` / `kimi` / `cursor` / `grok` のサブプロセスへ追加する環境変数。値の `$VAR` と `~` を展開する。`api` はこのキーを使わない |
+| `bin` | string | アダプタ依存 | `claude` / `codex` / `kimi` / `cursor` / `grok` が起動する実行ファイル（PATH に無いときはフルパス） |
+| `args` | array<string> | `[]` | 上記 5 種の専用 CLI アダプタで、Runner が生成した引数の後ろへ追加する引数。`command` では `command` 配列に直接書く |
 
-task の `meta.model`（run の `spec.models[agent]`、UI / MCP の `model` 指定）があると、エージェント定義の `model` をその task だけ上書きする。`meta.resume_session` は `resume` として渡されるが、これを CLI 引数に反映するのは `claude` だけ。
+task の `meta.model`（run の `spec.models[agent]`、UI / MCP の `model` 指定）があると、エージェント定義の `model` をその task だけ上書きする。`meta.resume_session` は `resume` として渡されるが、これを CLI 引数に反映するのは `claude` と `grok` だけ。
 
 ## アダプタ一覧
 
@@ -100,6 +100,7 @@ task の `meta.model`（run の `spec.models[agent]`、UI / MCP の `model` 指�
 | `command` | 任意コマンド | stdin または `{prompt}` | プレーンテキストまたは JSONL |
 | `kimi` | Kimi Code CLI | stdin | Kimi の `stream-json` |
 | `cursor` | Cursor Agent CLI | 末尾の引数 | Claude 互換の `stream-json` |
+| `grok` | Grok Build CLI（xAI） | 一時ファイル（`--prompt-file`） | Grok Build の `stream-json` |
 | `fake` | Runner 内蔵 | メモリ内 | 固定のデモ用イベント |
 
 エージェントの「個性」（配役・分担プロンプトに載る一言）は `recipes.py` の `TRAITS` に `kind` ごとに定義されている。`api` 系は「ファイル・コマンドは使えない。別ベンダーの視点・懐疑・外部知識で貢献」と扱われる。
@@ -290,6 +291,72 @@ cursor-agent -p --output-format stream-json
 }
 ```
 
+### `grok`
+
+Grok Build CLI（xAI のターミナル版エージェント。`~/.grok/bin/grok`）専用アダプタ。`api` 種別の Grok（api.x.ai、文章だけ・従量）とは別物で、こちらは **ファイルを読み書きしコマンドを動かせる**。課金は xAI のサブスクリプションの枠（`grok login` 済みのアカウント）で、usage に金額は載らない（`billing: "subscription"`）。
+
+```text
+grok --prompt-file TMPFILE --verbatim --output-format stream-json
+  [-m MODEL] [--reasoning-effort EFFORT]
+  [--always-approve | --permission-mode MODE] [--sandbox PROFILE]
+  [--cwd WORKDIR] [--resume SESSION] [--no-memory] [--max-turns N] [ARGS...]
+```
+
+- プロンプトは一時ファイル（0600、終了時に削除）で渡し、`--verbatim` を付ける。付けないと `/` で始まるプロンプトが slash command として実行される（`Unknown command: /tmp`）。
+- **頭なしの実行は許可を尋ねられない**。許可のフラグが無いとツール呼び出しは全部断られる（`permission required: ... was not run, as a headless run cannot ask for approval`）。そのため既定で `--always-approve` を付け、代わりに **`--sandbox strict`** で囲う。
+- 最終回答は **最後の assistant メッセージ**。CLI の `result.result` はそのターンの全メッセージを区切りなしで連結したものなので使わない。
+- `result` が `is_error: true` のとき、CLI は exit 0 でも task は失敗にする（exit code 1 に読み替え）。本文か `retry` 行が上限らしい言葉（rate limit / 429 / usage limit / quota）を含むと `usage.limit: true` が付く。**本物の上限に当てては確かめていない**（見分けは言葉の一致だけ）。
+
+| キー | 型 | 既定値 | 説明 |
+|---|---|---|---|
+| `bin` | string | `grok` | CLI のパスまたはコマンド名（`~` を展開する。普通は `~/.grok/bin/grok`） |
+| `model` | string | CLI の既定値（`grok models` で一覧） | `-m`。`"grok-4.7@high"` のように `@effort` を付けると `--reasoning-effort` になる |
+| `reasoning_effort` | string | なし | `--reasoning-effort`。`model` の `@effort` が優先 |
+| `sandbox` | string / false | `"strict"` | `--sandbox`。`"off"` / `""` / `false` で付けない（下の表） |
+| `always_approve` | boolean | `true` | true のとき `--always-approve` |
+| `permission_mode` | string | なし | 指定すると `--always-approve` の代わりに `--permission-mode`（`plan` など） |
+| `allow_remotes` | array<string> | `[]` | 作業フォルダが git の remote を持つとき、通してよい remote URL の正規表現（下記）。`["*"]` で全部通す |
+| `memory` | boolean | `false` | false のとき `--no-memory`（セッションをまたぐ記憶を切る。別プロジェクトの文面が混ざらないように） |
+| `max_turns` | number | なし | `--max-turns` |
+| `args` | array<string> | `[]` | 末尾に追加（例: `["--disable-web-search"]`） |
+| `env` | object | `{}` | CLI 用の環境変数 |
+
+`meta.resume_session` は `--resume` に渡る。
+
+#### sandbox
+
+| `sandbox` | 読める場所 | 書ける場所 | コマンドからの通信 |
+|---|---|---|---|
+| `strict`（既定） | 作業フォルダ + システムのパス + `~/.grok` | 作業フォルダ + `/tmp` | 止まる（Linux だけ。macOS では止まらない） |
+| `read-only` | どこでも | `/tmp` と `~/.grok` だけ | 止まる（Linux だけ） |
+| `workspace` | どこでも | 作業フォルダ + `/tmp` + `~/.grok` | 通る |
+| `off` | どこでも | どこでも | 通る |
+
+`strict` ではホームが読めないので、`~/.gitconfig` を読みに行った git が `fatal` で落ちる。アダプタは `strict` / `minimal` のとき `GIT_CONFIG_GLOBAL=/dev/null` を足して避ける（`env` に自分で書いてあればそのまま）。その代わり **`user.name` などホームの git 設定は効かない**ので、commit させる用途ならリポジトリ側に設定を置くか `sandbox: "workspace"` にする。`git fetch` / `pip install` など通信が要る作業も `strict` ではできない。Grok 自身の Web 検索は sandbox の外なので動く。
+
+#### `allow_remotes` — 送ってよいリポジトリだけ通す
+
+Grok Build は読んだ内容を xAI に送る。サインインしているのが個人のアカウントなら、**会社や顧客のリポジトリを送ってよいかは別に決めること**なので、既定は「送らない」側に倒してある:
+
+- 作業フォルダ（未指定なら Runner のカレント）が **git のリポジトリで remote を持つ** → remote の URL が **全部** `allow_remotes` のどれかに一致（`re.search`）しない限り、**CLI を起動せずに** task を失敗にする（transcript に理由、exit code 2）。
+- git のリポジトリでないフォルダ、remote の無いリポジトリは通る。
+
+```json
+"allow_remotes": ["github\\.com[:/]your-account/"]
+```
+
+限界: 見ているのは作業フォルダの remote だけ。プロンプトの本文（レビュー対象の回答や貼られたコード）はそのまま送られる。`sandbox` を `workspace` 以下に緩めると作業フォルダの外のファイルも読める。送ってはいけない run にはこのエージェントを選ばないこと。
+
+```json
+{
+  "name": "grok-local",
+  "kind": "grok",
+  "bin": "~/.grok/bin/grok",
+  "sandbox": "strict",
+  "allow_remotes": ["github\\.com[:/]your-account/"]
+}
+```
+
 ### `fake`
 
 外部 CLI・API キー・ネットワークを使わない内蔵アダプタ。Hub → Runner → transcript → finish の配線確認とデモに使う。固定で `system` / `thinking` / `tool_use` / `tool_result` / `result` を生成し、exit code 0 で終了する。
@@ -375,7 +442,7 @@ Runner は終了時に task の `meta` へ `exit_code` / `session_id` / `usage` 
 
 ## `examples/runner.json` の方針
 
-[examples/runner.json](../examples/runner.json) は JSON としてそのまま読み込める形を保ち、7 種のアダプタをすべて例示している（`.gitignore` の `runner.json` 規則から `!examples/runner.json` で除外して追跡）。導入時は次を変更する。
+[examples/runner.json](../examples/runner.json) は JSON としてそのまま読み込める形を保ち、8 種のアダプタをすべて例示している（`.gitignore` の `runner.json` 規則から `!examples/runner.json` で除外して追跡）。導入時は次を変更する。
 
 - `hub` / `token` / `host` を実環境に合わせる（`install-runner.sh` を使えば自動）
 - 存在しない CLI のエージェント定義を削除する

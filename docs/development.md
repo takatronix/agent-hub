@@ -42,7 +42,7 @@ agent_hub/
   league.py     匿名採点: 別名(A/B/C)、JSON 抽出、カテゴリ推定、tally、leaderboard、recommend
   notify.py     Notifier: ntfy への fire-and-forget POST（別スレッド、失敗は握りつぶす）
   runner.py     Runner デーモン: claim → adapter 実行 → transcript POST → finish
-  adapters.py   CLI/API ごとの変換器: claude / cursor / codex / kimi / command / api / fake
+  adapters.py   CLI/API ごとの変換器: claude / cursor / codex / kimi / grok / command / api / fake
   client.py     HubClient: urllib の薄い HTTP クライアント（Runner / hubctl / MCP 共通）
   mcp_server.py stdio MCP サーバ（JSON-RPC を手書き。11 ツール）
   cli.py        hubctl（8 サブコマンド）
@@ -50,8 +50,8 @@ agent_hub/
   util.py       now_iso / new_id / dumps / loads / load_dotenv / truncate
 bin/            hub, hub-runner, hub-mcp, hubctl（リポジトリ直下に cd し PYTHONPATH を通して python3 -m を exec するだけ）
 deploy/         systemd unit ×2、install-runner.sh
-examples/       runner.json（全 7 種別の例）、claude-code-mcp.json
-tests/          8 ファイル（後述）
+examples/       runner.json（全 8 種別の例）、claude-code-mcp.json
+tests/          11 ファイル（後述）
 ```
 
 ### モジュール間の依存
@@ -162,7 +162,7 @@ PYTHONPATH=. python3 -m unittest tests.test_hub.EndToEndTest -v
 PYTHONPATH=. python3 -m unittest tests.test_hub.StoreRecipeTest.test_review_panel_flow
 ```
 
-外部プロセスも外部ネットワークも使わない。ただし HTTP 系のテスト（`EndToEndTest`、`test_server_fixes`、`test_schedule` の HTTP 部分）は **127.0.0.1 の空きポートに bind する**ので、ソケットを禁止したサンドボックスでは `PermissionError` になる。CI ではそのまま 1 行で足りる。
+外部ネットワークは使わない（外部プロセスは `test_grok_adapter` の偽 CLI と `git` だけ）。ただし HTTP 系のテスト（`EndToEndTest`、`test_server_fixes`、`test_schedule` の HTTP 部分）は **127.0.0.1 の空きポートに bind する**ので、ソケットを禁止したサンドボックスでは `PermissionError` になる。CI ではそのまま 1 行で足りる。
 
 | ファイル / クラス | 何を守っているか | 使い方 |
 |---|---|---|
@@ -177,6 +177,7 @@ PYTHONPATH=. python3 -m unittest tests.test_hub.StoreRecipeTest.test_review_pane
 | `test_notify.py` | `HUB_NTFY_URL` 無しは no-op、本文の組み立て、日本語タイトルはヘッダでなく本文へ、failed のタグ | `Notifier` を `urlopen` 差し替えで |
 | `test_league_fixes.py` | leaderboard が parallel（採点あり）を含み、採点なし parallel を除き、review_panel を従来どおり集計 | 純関数 |
 | `test_ui_features.py` / `test_ui_fixes.py` | `ui.py` の文字列検査: 定期実行 UI と API 配線、通知トグル、`jesc` によるインラインハンドラのエスケープ、実況ライン、フリート描画、スクロール追従の回帰 | `INDEX_HTML` を文字列として検査 |
+| `test_grok_adapter.py` | `grok` アダプタ: 引数（`--verbatim`・sandbox・許可）、stream-json の正規化、上限・許可なし・異常終了、`allow_remotes` で断る時は CLI を起動しないこと | 一時フォルダに偽の `grok` 実行ファイル（Python スクリプト）を置いて `run_grok` を直接。`git init` もするので `git` が要る |
 
 ### テストを書くときの型
 

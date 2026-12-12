@@ -107,7 +107,7 @@ class GrokRunTest(unittest.TestCase):
         msgs, res, rec = self._run(prompt="/slash で始まる\n-p も平気", model="grok-4.7@high")
         argv = rec["argv"]
         self.assertEqual(argv[0], "--prompt-file")
-        self.assertEqual(argv[2:], ["--output-format", "stream-json", "-m", "grok-4.7", "--reasoning-effort", "high",
+        self.assertEqual(argv[2:], ["--verbatim", "--output-format", "stream-json", "-m", "grok-4.7", "--reasoning-effort", "high",
                                     "--always-approve", "--sandbox", "strict", "--cwd", str(self.work), "--no-memory"])
         self.assertEqual(rec["prompt"], "/slash で始まる\n-p も平気")
         self.assertEqual(rec["prompt_mode"], "0o600")
@@ -120,7 +120,7 @@ class GrokRunTest(unittest.TestCase):
     def test_optional_flags(self):
         _, _, rec = self._run(sandbox="workspace", memory=True, max_turns=7, resume="sess-0", args=["--disable-web-search"])
         argv = rec["argv"][2:]
-        self.assertEqual(argv, ["--output-format", "stream-json", "--always-approve", "--sandbox", "workspace",
+        self.assertEqual(argv, ["--verbatim", "--output-format", "stream-json", "--always-approve", "--sandbox", "workspace",
                                 "--cwd", str(self.work), "--resume", "sess-0", "--max-turns", "7", "--disable-web-search"])
         self.assertEqual(rec["git_config_global"], os.environ.get("GIT_CONFIG_GLOBAL"))  # untouched outside strict
 

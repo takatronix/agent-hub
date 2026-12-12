@@ -10,6 +10,7 @@ Config (JSON), e.g. runner.json:
     {"name": "claude-b", "kind": "claude", "env": {"CLAUDE_CONFIG_DIR": "~/.claude-b"}, "model": "opus"},
     {"name": "codex",    "kind": "codex",  "model": "gpt-6-astra", "reasoning_effort": "ultra"},
     {"name": "kimi",     "kind": "kimi",   "model": "kimi-code/k3"},
+    {"name": "grok-build", "kind": "grok", "allow_remotes": ["github\\.com[:/]me/"]},
     {"name": "fake-1",   "kind": "fake"}
   ],
   "workdir_root": "~/work",

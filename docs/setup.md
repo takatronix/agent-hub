@@ -23,7 +23,7 @@ Hub を 1 台、Runner を各マシンに入れて、Claude Code から MCP で�
 | Python | 3.9 以上（標準ライブラリのみ。`pip install` 不要）。SQLite は `sqlite3` モジュール同梱のもので可 |
 | OS | Linux（x86 / ARM・Jetson 可）、macOS。Windows は未検証 |
 | ネットワーク | Hub の TCP 8765 に各 Runner から到達できること。**Tailscale 内で使う前提**（認証はトークンのみで TLS なし） |
-| Runner 側の CLI | 動かしたいものだけ: `claude`（Claude Code）、`codex`（Codex CLI）、`kimi`、`cursor-agent`。`api` 種別は CLI 不要（API キーのみ） |
+| Runner 側の CLI | 動かしたいものだけ: `claude`（Claude Code）、`codex`（Codex CLI）、`kimi`、`cursor-agent`、`grok`（Grok Build）。`api` 種別は CLI 不要（API キーのみ） |
 | 配置場所 | **`~/agent-hub`** に clone すること。`deploy/*.service` は `/home/<user>/agent-hub` を決め打ちしている（別の場所に置くなら unit を編集） |
 
 用語（[architecture.md の用語集](architecture.md#4-用語集) と同じ）:
@@ -203,7 +203,7 @@ journalctl -u agent-hub-runner@$USER -f
   ```
 - Runner を stop / restart すると、実行中の CLI 子プロセスも cgroup ごと止まる（systemd の既定 `KillMode=control-group`）。その task は Hub 側のリーパーが回収する（§8「running のまま止まっている」）。
 - **root で動かさない**。`claude --dangerously-skip-permissions` は root では拒否される。
-- sudo が無いマシンでは `tmux` / `screen` / `nohup` で:
+- sudo が無いマシンでは systemd の **user unit**（[deploy/agent-hub-runner.user.service](../deploy/agent-hub-runner.user.service)。置き方はファイル先頭のコメント）か、`tmux` / `screen` / `nohup` で:
   ```bash
   nohup ~/agent-hub/bin/hub-runner -c ~/.agent-hub/runner.json >> ~/.agent-hub/runner.log 2>&1 &
   ```

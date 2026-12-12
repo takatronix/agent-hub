@@ -33,7 +33,7 @@ agent-hub が「何を・どこで・どう」担っているかの見取り図�
         ▼                                           │
 ┌─ Runner（各マシンに常駐）── agent_hub/runner.py ──┴──────────────────┐
 │  自分宛の task を掴む → アダプタで実 CLI/API を起動 → 出力を hub へ流す  │
-│  アダプタ(adapters.py): claude / codex / api / command / kimi / cursor / fake │
+│  アダプタ(adapters.py): claude / codex / api / command / kimi / cursor / grok / fake │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -177,7 +177,7 @@ task は「宛先エージェントを決めて queue に積む → Runner が�
 | **Hub** | 1 台に常駐する中枢プロセス（`server.py`）。API・SSE・台帳・UI・レシピ・リーパー・スケジューラを内包。 |
 | **Runner** | 各マシンに常駐し、自分宛 task を掴んで実 CLI を回すワーカー（`runner.py`）。 |
 | **Agent（エージェント）** | Runner が管理する 1 つの実行主体（例 `claude-aspa1`）。名前＝アカウント／マシン／CLI の組で **Hub 全体で一意**。同時 1 task。 |
-| **Adapter（アダプタ）／kind** | 各ベンダーの CLI / API を共通の stream に正規化する層。`claude` / `codex` / `api` / `command` / `kimi` / `cursor` / `fake`。詳細は [agents](agents.md)。 |
+| **Adapter（アダプタ）／kind** | 各ベンダーの CLI / API を共通の stream に正規化する層。`claude` / `codex` / `api` / `command` / `kimi` / `cursor` / `grok` / `fake`。詳細は [agents](agents.md)。 |
 | **Orchestrator（オーケストレーター）** | 「誰に何を頼むか」を判断する頭脳＝あなたの Claude Code セッション。MCP 経由で hub を操作。（コード上の `Orchestrator` クラスはレシピの状態機械で、別物） |
 | **Recipe（レシピ）** | 再現したい協働の型を決定論で固定した状態機械。`single` / `parallel` / `review_panel` / `team`。詳細は [recipes](recipes.md)。 |
 | **Run（ラン）／ミッション** | レシピ 1 回の実行。UI では「ミッション」。複数の task を束ねる。 |

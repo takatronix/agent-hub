@@ -656,12 +656,13 @@ def run_grok(prompt: str, workdir: str | None, cfg: dict[str, Any], res: Adapter
         yield {"role": "stderr", "content": refusal, "data": {"refused": "allow_remotes"}}
         res.exit_code = 2
         return
-    # the prompt goes through a file: no argv length limit, and a leading "/" or "-" is not read as a command / flag
+    # the prompt goes through a file (no argv length limit, a leading "-" is not a flag) with --verbatim:
+    # without it a prompt that starts with "/" is run as a slash command ("Unknown command: /tmp")
     fd, prompt_path = tempfile.mkstemp(prefix="hub-grok-", suffix=".txt")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(prompt)
     try:
-        cmd = [cfg.get("bin", "grok"), "--prompt-file", prompt_path, "--output-format", "stream-json"]
+        cmd = [os.path.expanduser(cfg.get("bin", "grok")), "--prompt-file", prompt_path, "--verbatim", "--output-format", "stream-json"]
         cmd += grok_model_args(cfg)
         cmd += grok_permission_args(cfg)
         if workdir:

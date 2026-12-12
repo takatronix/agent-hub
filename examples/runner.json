@@ -13,6 +13,8 @@
      "sandbox": "workspace-write", "bypass_sandbox": false},
     {"name": "kimi-runner-host", "kind": "kimi", "model": "kimi-code/k3", "thinking": true},
     {"name": "cursor-runner-host", "kind": "cursor", "force": true},
+    {"name": "grok-runner-host", "kind": "grok", "description": "Grok Build CLI (xAI subscription)",
+     "bin": "~/.grok/bin/grok", "sandbox": "strict", "allow_remotes": ["github\\.com[:/]your-account/"]},
     {"name": "grok", "kind": "api", "base_url": "https://api.x.ai/v1", "model": "grok-4.6",
      "api_key_env": "XAI_API_KEY", "price_in": 2.0, "price_out": 6.0},
     {"name": "kimi-api", "kind": "api", "base_url": "https://api.moonshot.ai/v1", "model": "kimi-k2-thinking",
