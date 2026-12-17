@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 from typing import Any, Callable
 
@@ -12,14 +13,20 @@ from . import league
 from .util import load_dotenv, truncate
 
 INSTRUCTIONS = (
-    "agent-hub lets you delegate work to other AI agents (Claude on other accounts/machines, Codex, Kimi) "
+    "agent-hub lets you delegate work to other AI agents (Claude on other accounts/machines, Codex/GPT-6 Astra, Kimi, Grok) "
     "and run cross-vendor review panels. Use list_agents to see who is online, dispatch for a single job, "
     "review_panel to have several agents solve + review each other + synthesize. Results are stored on the hub "
     "and visible in the web UI; always report the run URL to the user."
 )
 
 
+_local = threading.local()  # per-thread HubClient override (the hub's own HTTP transport injects one)
+
+
 def _client() -> HubClient:
+    c = getattr(_local, "client", None)
+    if c is not None:
+        return c
     load_dotenv()
     return HubClient()
 
@@ -34,7 +41,7 @@ def _wait_run(c: HubClient, run_id: str, timeout: float) -> dict[str, Any]:
         run = c.get(f"/api/runs/{run_id}")["run"]
         if run["status"] != "running" or time.time() >= deadline:
             return run
-        time.sleep(5)
+        time.sleep(min(5.0, max(0.05, deadline - time.time())))
 
 
 def _run_summary(run: dict[str, Any]) -> dict[str, Any]:
@@ -133,6 +140,26 @@ def t_leaderboard(a: dict[str, Any]) -> Any:
     return _client().get("/api/leaderboard")["leaderboard"]
 
 
+def t_submit_result(a: dict[str, Any]) -> Any:
+    """Settle a running task of a webhook agent. Limited to that kind: POST /mcp is reachable from the internet,
+    and its token must not be able to forge the answers of the other agents."""
+    c = _client()
+    result, error = (a.get("result") or "").strip(), (a.get("error") or "").strip()
+    if not result and not error:
+        raise ValueError("result or error is required")
+    task = c.get(f"/api/tasks/{a['task_id']}")["task"]
+    kinds = {x["name"]: x["kind"] for x in c.get("/api/agents")["agents"]}
+    if kinds.get(task["agent"]) != "webhook":
+        raise ValueError(f"task {task['id']} does not belong to a webhook agent")
+    if task["status"] != "running":
+        raise ValueError(f"task {task['id']} is already {task['status']}; the answer was not recorded")
+    c.post("/api/messages", {"items": [{"task_id": task["id"], "actor": task["agent"],
+                                        "role": "assistant" if result else "stderr", "content": result or error, "data": {}}]})
+    done = c.post(f"/api/tasks/{task['id']}/finish", {"status": "done" if result else "failed", "result": result or None,
+                                                      "error": None if result else error, "meta": {"kind": "webhook"}})["task"]
+    return {"task_id": done["id"], "recorded": done["status"]}
+
+
 AGENT_ARR = {"type": "array", "items": {"type": "string"}}
 TOOLS: list[tuple[str, str, dict[str, Any], Callable[[dict[str, Any]], Any]]] = [
     ("list_agents", "List agents currently online on the hub (name, kind, host).",
@@ -140,12 +167,12 @@ TOOLS: list[tuple[str, str, dict[str, Any], Callable[[dict[str, Any]], Any]]] = 
     ("dispatch", "Send one prompt to one agent and (by default) wait for its final answer.",
      {"type": "object", "required": ["agent", "prompt"], "properties": {
          "agent": {"type": "string"}, "prompt": {"type": "string"}, "workdir": {"type": "string", "description": "absolute path on the runner machine"},
-         "model": {"type": "string", "description": "model override for this job, e.g. opus / fable / sonnet"},
+         "model": {"type": "string", "description": "model override for this job. claude: opus / fable / sonnet; codex: gpt-6-astra, gpt-6-astra@ultra (model@reasoning_effort), gpt-5.6-sol"},
          "project": {"type": "string"}, "title": {"type": "string"}, "wait": {"type": "boolean"}, "timeout": {"type": "number"}}}, t_dispatch),
     ("review_panel", "Cross-vendor review: each solver answers independently, reviewers critique each other, synthesizer merges. Returns the synthesized result.",
      {"type": "object", "required": ["prompt", "solvers"], "properties": {
          "prompt": {"type": "string"}, "solvers": AGENT_ARR, "reviewers": AGENT_ARR, "synthesizer": {"type": "string"},
-         "models": {"type": "object", "description": "per-agent model override, e.g. {\"claude-aspa1\": \"opus\"}", "additionalProperties": {"type": "string"}},
+         "models": {"type": "object", "description": "per-agent model override, e.g. {\"claude-aspa1\": \"fable\", \"codex-aspa1\": \"gpt-6-astra@ultra\"}", "additionalProperties": {"type": "string"}},
          "angles": {"type": "object", "description": "per-solver assigned viewpoint/focus text so agents divide the problem instead of duplicating work", "additionalProperties": {"type": "string"}},
          "auto_angles": {"type": "boolean", "description": "default true: a planner agent assigns angles from agent profiles (traits + leaderboard) before solving"},
          "planner": {"type": "string", "description": "agent that assigns angles (default: synthesizer)"},
@@ -154,7 +181,7 @@ TOOLS: list[tuple[str, str, dict[str, Any], Callable[[dict[str, Any]], Any]]] = 
     ("team", "Cooperative division of labor: a leader splits the job into per-member assignments, members work in parallel, integrator merges, everyone reviews, integrator finalizes. DEFAULT for building things together.",
      {"type": "object", "required": ["prompt", "members"], "properties": {
          "prompt": {"type": "string"}, "members": AGENT_ARR, "integrator": {"type": "string"}, "reviewers": AGENT_ARR,
-         "models": {"type": "object", "additionalProperties": {"type": "string"}}, "workdir": {"type": "string"},
+         "models": {"type": "object", "description": "per-agent model override, e.g. {\"codex-aspa1\": \"gpt-6-astra@ultra\"}", "additionalProperties": {"type": "string"}}, "workdir": {"type": "string"},
          "project": {"type": "string"}, "title": {"type": "string"}, "wait": {"type": "boolean"}, "timeout": {"type": "number"}}}, t_team),
     ("parallel", "Same prompt to several agents at once; answers are then anonymously cross-scored (no synthesis).",
      {"type": "object", "required": ["prompt", "agents"], "properties": {
@@ -170,8 +197,60 @@ TOOLS: list[tuple[str, str, dict[str, Any], Callable[[dict[str, Any]], Any]]] = 
      {"type": "object", "properties": {"prompt": {"type": "string"}, "category": {"type": "string", "enum": league.CATEGORIES}, "k": {"type": "integer"}}}, t_recommend_agents),
     ("leaderboard", "Per-agent, per-category scores from anonymous reviews (avg score, times judged best, times adopted).",
      {"type": "object", "properties": {}}, t_leaderboard),
+    ("submit_result", "For webhook agents only: return the final answer of a task you received by webhook. Call once with task_id and result (or error).",
+     {"type": "object", "required": ["task_id"], "properties": {
+         "task_id": {"type": "string"}, "result": {"type": "string", "description": "the complete final answer"},
+         "error": {"type": "string", "description": "why the task could not be done (instead of result)"}}}, t_submit_result),
     ("list_runs", "List recent runs.", {"type": "object", "properties": {"project": {"type": "string"}, "limit": {"type": "integer"}}}, t_list_runs),
 ]
+
+
+BY_NAME = {t[0]: t for t in TOOLS}
+WAITING_TOOLS = ("dispatch", "review_panel", "team", "parallel", "wait_run")
+RUNNING_HINT = "まだ実行中。続きは wait_run(run_id) か get_run(run_id, include_results=true) で取る"
+
+
+def handle(req: dict[str, Any], max_wait: float | None = None, client: HubClient | None = None) -> dict[str, Any] | None:
+    """Process one JSON-RPC message and return the response (None for notifications).
+
+    max_wait caps the blocking tools' `timeout` — the HTTP transport uses it because a remote client
+    (Grok など) gives up on a tool call long before the stdio default of 30 minutes. A capped run comes
+    back with status "running" plus a hint to poll it.
+    client, when given, replaces the env-configured HubClient for this call (the hub calls itself).
+    """
+    rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
+    if method == "initialize":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": params.get("protocolVersion", "2024-11-05"),
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "agent-hub", "version": "0.1.0"}, "instructions": INSTRUCTIONS}}
+    if rid is None:  # notifications (notifications/initialized, notifications/cancelled, ...) have no response
+        return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": [{"name": n, "description": d, "inputSchema": s} for n, d, s, _ in TOOLS]}}
+    if method == "tools/call":
+        name = params.get("name")
+        if name not in BY_NAME:
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown tool {name}"}}
+        args = dict(params.get("arguments") or {})
+        if max_wait is not None and name in WAITING_TOOLS:
+            try:
+                args["timeout"] = min(float(args.get("timeout") or max_wait), max_wait)
+            except (TypeError, ValueError):
+                args["timeout"] = max_wait
+        if client is not None:
+            _local.client = client
+        try:
+            out = BY_NAME[name][3](args)
+            if max_wait is not None and isinstance(out, dict) and out.get("status") == "running":
+                out["hint"] = RUNNING_HINT
+            return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=1)}]}}
+        except Exception as e:  # noqa: BLE001
+            return {"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}]}}
+        finally:
+            if client is not None:
+                _local.client = None
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown method {method}"}}
 
 
 def _send(msg: dict[str, Any]) -> None:
@@ -180,7 +259,6 @@ def _send(msg: dict[str, Any]) -> None:
 
 
 def main() -> None:
-    by_name = {t[0]: t for t in TOOLS}
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -189,28 +267,9 @@ def main() -> None:
             req = json.loads(line)
         except json.JSONDecodeError:
             continue
-        rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
-        if method == "initialize":
-            _send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": params.get("protocolVersion", "2024-11-05"),
-                   "capabilities": {"tools": {}}, "serverInfo": {"name": "agent-hub", "version": "0.1.0"}, "instructions": INSTRUCTIONS}})
-        elif method == "notifications/initialized":
-            continue
-        elif method == "ping":
-            _send({"jsonrpc": "2.0", "id": rid, "result": {}})
-        elif method == "tools/list":
-            _send({"jsonrpc": "2.0", "id": rid, "result": {"tools": [{"name": n, "description": d, "inputSchema": s} for n, d, s, _ in TOOLS]}})
-        elif method == "tools/call":
-            name = params.get("name")
-            if name not in by_name:
-                _send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown tool {name}"}})
-                continue
-            try:
-                out = by_name[name][3](params.get("arguments") or {})
-                _send({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=1)}]}})
-            except Exception as e:  # noqa: BLE001
-                _send({"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}]}})
-        elif rid is not None:
-            _send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown method {method}"}})
+        res = handle(req)
+        if res is not None:
+            _send(res)
 
 
 if __name__ == "__main__":

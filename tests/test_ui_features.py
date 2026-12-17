@@ -68,6 +68,22 @@ class TestUiFeatures(unittest.TestCase):
         self.assertIn("tool_use", self.html)  # raw log rendering still present
         self.assertIn("tool_result", self.html)
 
+    # --- visual home: living fleet + hero + collapsible form ---
+    def test_visual_home_present(self):
+        for marker in ('class="stage"', 'id="fleet"', 'id="hero"', "function renderHero",
+                       "const fleetViz", "requestAnimationFrame", 'id="newfold"'):
+            self.assertIn(marker, self.html, marker)
+
+    def test_fleet_pauses_when_hidden(self):
+        # the RAF loop must stop when the tab is hidden and off the home route
+        self.assertIn("visibilitychange", self.html)
+        self.assertIn("fleetViz.stop()", self.html)
+
+    def test_text_regression_fixed(self):
+        # a subagent edit had corrupted 頼む -> 頑む; guard against it coming back
+        self.assertNotIn("頑む", self.html)
+        self.assertNotIn("頑み", self.html)
+
 
 if __name__ == "__main__":
     unittest.main()

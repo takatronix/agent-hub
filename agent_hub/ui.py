@@ -89,6 +89,23 @@ details summary{cursor:pointer;color:var(--mut);font-size:12px;padding:3px 0;lis
 .skel{height:14px;border-radius:6px;background:linear-gradient(90deg,var(--card2),var(--line),var(--card2));background-size:200% 100%;animation:shimmer 1.4s linear infinite;margin:8px 0}
 .settled .card,.settled .col,.settled .run,.settled .ag{animation:none}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(20px);background:var(--card2);border:1px solid var(--line);padding:10px 16px;border-radius:12px;opacity:0;transition:.3s;z-index:9;box-shadow:0 10px 30px rgba(0,0,0,.3)}.toast.show{opacity:1;transform:translateX(-50%)}
+/* ---- visual home: living fleet + hero ---- */
+.stage{position:relative;border:1px solid var(--line);border-radius:var(--r);overflow:hidden;background:radial-gradient(120% 140% at 50% 0%,rgba(91,140,255,.10),transparent 55%),var(--card);margin-bottom:16px;box-shadow:0 10px 30px rgba(0,0,0,.18)}
+.stage canvas{display:block;width:100%;height:200px}@media(max-width:640px){.stage canvas{height:150px}}
+.stage .ov{position:absolute;inset:0;padding:14px 18px;display:flex;flex-direction:column;justify-content:space-between;pointer-events:none}
+.stage .ov .top{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+.stage .ov h2{margin:0;font-size:15px;font-weight:600}.stage .ov .lead{font-size:12.5px;color:var(--mut);margin-top:2px}
+.stage .beat{font-size:12px;color:var(--mut);display:flex;gap:14px;flex-wrap:wrap;text-shadow:0 1px 6px rgba(0,0,0,.5)}.stage .beat b{color:var(--fg);font-weight:700;font-size:15px}
+.hero{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;margin-bottom:16px}
+.mcard{position:relative;border:1px solid var(--line);border-radius:14px;padding:12px 14px;background:linear-gradient(180deg,rgba(245,158,11,.06),transparent 45%),var(--card);cursor:pointer;transition:.18s;overflow:hidden;animation:rise .4s both}
+.mcard:hover{border-color:var(--warn);transform:translateY(-2px)}.mcard:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:linear-gradient(var(--warn),var(--acc2))}
+.mcard .ti{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.mcard .ph{font-size:11.5px;color:var(--warn);margin:2px 0 8px}
+.mcard .act{font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:17px;font-family:var(--mono)}
+.mcard .pbar{height:5px;border-radius:99px;background:var(--line);overflow:hidden;margin:9px 0 8px}.mcard .pbar i{display:block;height:100%;background:linear-gradient(90deg,var(--warn),var(--acc));transition:width .6s}
+.mrow{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.newbtn{display:flex;align-items:center;gap:10px;width:100%;justify-content:center;background:transparent;border:1px dashed var(--line);color:var(--mut);box-shadow:none;font-weight:600;padding:13px}
+.newbtn:hover:not(:disabled){border-color:var(--acc);color:var(--fg);transform:none}
+details.fold>summary{cursor:pointer;list-style:none;color:var(--mut);font-size:13px;padding:6px 0;user-select:none}details.fold>summary::-webkit-details-marker{display:none}details.fold>summary:before{content:"▸ ";color:var(--dim)}details.fold[open]>summary:before{content:"▾ "}
 </style></head><body>
 <header><a class="logo" href="/" onclick="event.preventDefault();go('/')">agent-hub</a><span id="crumb" class="crumb"></span><span class="sp"></span><span id="live" class="live"><b></b>offline</span><span class="theme" id="bell" title="通知オン/オフ">🔔</span><span class="theme" id="theme" title="テーマ切替">☾</span></header>
 <main id="app"><div class="card"><div class="skel" style="width:40%"></div><div class="skel"></div><div class="skel" style="width:70%"></div></div></main>
@@ -136,13 +153,18 @@ function md(src){let t=esc(src||'');const blocks=[];t=t.replace(/```([\w+-]*)\n(
  flushT();if(list)out.push(`</${list}>`);return out.join('\n').replace(/[](\d+)[]/g,(m,i)=>blocks[+i])}
 /* ---------------- home ---------------- */
 let selected=[],recipe='team',models={};
-const MODELS={claude:['','opus','fable','sonnet','haiku'],codex:['','gpt-5.6-sol','gpt-5.5'],api:['']};
+const MODELS={claude:['','opus','fable','sonnet','haiku'],codex:['','gpt-6-astra','gpt-6-astra@ultra','gpt-6-astra@xhigh','gpt-5.6-sol','gpt-5.5'],api:['']};
 function modelSel(n){const k=kindOf(n);const opts=MODELS[k];if(!opts||opts.length<2)return'';const a=agents.find(x=>x.name===n);const def=(a&&a.meta&&a.meta.model)||'既定';return`<select class="msel" title="この run で使うモデル（既定: ${def}）" onclick="event.stopPropagation()" onchange="models['${jesc(n)}']=this.value||undefined;updateForm()" style="width:auto;padding:2px 6px;border-radius:8px;font-size:11px;background:var(--bg2);border:1px solid var(--line);color:${models[n]?'var(--acc)':'var(--mut)'}">${opts.map(o=>`<option value="${o}" ${(models[n]||'')===o?'selected':''}>${o||def}</option>`).join('')}</select>`}
-async function showHome(){runsKey='';agentsKey='';schedKey='';$('#crumb').textContent='';const [a,r,sc]=await Promise.all([api('/api/agents'),api('/api/runs?limit=100'),api('/api/schedules').catch(()=>({schedules:[]}))]);agents=a.agents;selected=selected.filter(n=>agents.some(x=>x.name===n&&x.online));
- $('#app').innerHTML=`<div class="grid">
+async function showHome(){runsKey='';agentsKey='';schedKey='';heroKey='';$('#crumb').textContent='';const [a,r,sc]=await Promise.all([api('/api/agents'),api('/api/runs?limit=100'),api('/api/schedules').catch(()=>({schedules:[]}))]);agents=a.agents;selected=selected.filter(n=>agents.some(x=>x.name===n&&x.online));
+ const anyRunning=r.runs.some(x=>x.status==='running');
+ $('#app').innerHTML=`
+ <div class="stage"><canvas id="fleet"></canvas><div class="ov"><div class="top"><div><h2>フリート</h2><div class="lead" id="fleetlead"></div></div><div class="beat" id="fleetbeat"></div></div></div></div>
+ <div class="hero" id="hero"></div>
+ <div class="grid">
  <aside><div class="card"><h2>エージェント</h2><div class="sub">タップして参加者に追加</div><div id="agents"></div></div></aside>
  <section>
-  <div class="card"><h2>新しいミッション</h2><div class="sub">課題を書く → 誰に頼むか選ぶ → 開始。AI 同士のやりとりは全部記録されます</div>
+  <div class="card"><details class="fold" id="newfold" ${anyRunning?'':'open'}><summary><b style="color:var(--fg);font-size:15px">＋ 新しいミッション</b> <span class="tiny">課題を書く → 誰に頼むか選ぶ → 開始</span></summary>
+   <div style="margin-top:12px"></div>
    <div class="step"><span class="n">1</span><h3>課題</h3><span>やってほしいこと</span></div>
    <textarea id="prompt" placeholder="例：/home/aspa1/aspa-navigation の localization が周期的に飛ぶ原因を特定し、修正案とテスト手順を示せ"></textarea>
    <div class="row" style="margin-top:8px"><input id="workdir" placeholder="作業ディレクトリ（実行マシン上のパス／ファイルを触らないなら空）"><input id="project" placeholder="project 名（省略可）" style="flex:0 1 220px"></div>
@@ -153,20 +175,48 @@ async function showHome(){runsKey='';agentsKey='';schedKey='';$('#crumb').textCo
    <div class="row" id="synthrow" style="margin-top:10px"><label style="flex:0 1 420px"><span class="tiny" id="synthlabel">統合役</span><select id="synth"></select></label><label id="anglesrow" style="flex:0 1 auto;display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="autoangles" checked style="width:auto"> <span class="tiny">配役を AI に任せる（個性・実績から担当視点を割り当て）</span></label></div>
    <div class="row" id="schedrow" style="margin-top:10px"><label style="flex:0 1 auto;display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="schedon" onchange="updateForm()" style="width:auto"> <span class="tiny">⏰ 定期実行（この課題を繰り返し自動実行）</span></label><label id="schedint" style="flex:0 1 auto;display:none;gap:6px;align-items:center"><span class="tiny">間隔</span><select id="interval" style="width:auto;flex:0 0 auto"><option value="1800">30分ごと</option><option value="3600" selected>1時間ごと</option><option value="21600">6時間ごと</option><option value="86400">毎日</option></select></label></div>
    <div style="margin-top:16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap"><button id="start">🚀 開始</button><span class="tiny" id="hint"></span></div>
-  </div>
+  </details></div>
   <div class="card"><h2>定期ミッション <span class="tiny">⏰ 自動実行</span></h2><div class="sub">決めた間隔で自動的に走るミッション。上のフォームで「⏰ 定期実行」を ON にすると登録できます</div><div id="schedules"></div></div>
   <div class="card"><h2>ミッション履歴</h2><div class="sub">過去のやりとりは全部ここに残ります</div><div id="runs"></div></div>
-  <div class="card"><h2>成績表 <span class="tiny">匿名審査リーグ</span></h2><div class="sub">レビュー時は回答者を伏せて採点。誰が何に強いかが溜まっていき、「おすすめの顔ぶれ」に使われます</div><div id="board"></div></div>
+  <div class="card"><details class="fold"><summary><b style="color:var(--fg);font-size:15px">成績表</b> <span class="tiny">匿名審査リーグ — 誰が何に強いか</span></summary><div style="margin-top:10px" id="board"></div></details></div>
  </section></div>`;
- renderAgents();renderRuns(r.runs);renderSchedules(sc.schedules);renderRecipes();updateForm();renderBoard();
+ renderAgents();renderHero(r.runs);renderRuns(r.runs);renderSchedules(sc.schedules);renderRecipes();updateForm();renderBoard();fleetViz.start($('#fleet'));
  $('#start').onclick=start;
  $('#cast').onclick=async()=>{const prompt=$('#prompt').value.trim();if(!prompt)return toast('先に課題を書いてください（内容からカテゴリを判定します）');const j=await api('/api/recommend',{prompt,k:3});const rec=j.recommend;selected=rec.solvers.filter(n=>agents.some(a=>a.name===n&&a.online));recipe='review_panel';renderRecipes();renderAgents();updateForm();if(rec.synthesizer)$('#synth').value=rec.synthesizer;$('#castnote').textContent=`カテゴリ「${CAT_JA[rec.category]||rec.category}」の成績から選びました`;toast('顔ぶれを提案しました')};
- const s=connect(null);s.addEventListener('message',e=>{let m;try{m=JSON.parse(e.data).message}catch(err){return}const a=activityOf(m);if(a&&m&&m.run_id){RUNACT[m.run_id]=a;const line=document.querySelector(`.run[data-run="${m.run_id}"] .act`);if(line)line.innerHTML=a}});s.addEventListener('run',async e=>{notifyRun(e);renderRuns((await api('/api/runs?limit=100')).runs);renderSchedules((await api('/api/schedules').catch(()=>({schedules:[]}))).schedules)});s.addEventListener('agent',async()=>{agents=(await api('/api/agents')).agents;renderAgents()})}
+ const s=connect(null);s.addEventListener('message',e=>{let m;try{m=JSON.parse(e.data).message}catch(err){return}const a=activityOf(m);if(a&&m&&m.run_id){RUNACT[m.run_id]=a;document.querySelectorAll(`.run[data-run="${m.run_id}"] .act,.mcard[data-run="${m.run_id}"] .act`).forEach(el=>el.innerHTML=a)}});s.addEventListener('run',async e=>{notifyRun(e);const rr=(await api('/api/runs?limit=100')).runs;renderHero(rr);renderRuns(rr);renderSchedules((await api('/api/schedules').catch(()=>({schedules:[]}))).schedules)});s.addEventListener('agent',async()=>{agents=(await api('/api/agents')).agents;renderAgents();fleetViz.sync(agents)})}
+let heroKey='';
+function renderHero(runs){const el=$('#hero');if(!el)return;const live=runs.filter(r=>r.status==='running');const k=live.map(r=>r.id+(r.state.phase||'')).join();if(k===heroKey)return;heroKey=k;
+ if(!live.length){el.innerHTML=`<div class="mcard" style="cursor:default;background:var(--card)"><div class="ti" style="color:var(--mut);font-weight:500">いま動いているミッションはありません</div><div class="act">下の「＋ 新しいミッション」から始めましょう</div></div>`;return}
+ el.innerHTML=live.map(r=>{const parts=r.spec.solvers||r.spec.members||r.spec.agents||(r.spec.agent?[r.spec.agent]:[]);const ph=PHASES[r.recipe]||[];const done=ph.findIndex(p=>p[0]===r.state.phase);const pct=ph.length?Math.round((Math.max(0,done)+.5)/ph.length*100):40;const phn=(ph.find(p=>p[0]===r.state.phase)||[])[1]||'進行中';
+  return`<div class="mcard" data-run="${r.id}" onclick="go('/runs/${r.id}')"><div class="ti">${esc(r.title)}</div><div class="ph">● ${esc((RECIPES.find(x=>x[0]===r.recipe)||[])[1]||r.recipe)} · ${esc(phn)}中</div><div class="pbar"><i style="width:${pct}%"></i></div><div class="mrow"><div class="avs">${parts.map(n=>av(n)).join('')}</div></div><div class="act">${RUNACT[r.id]||'…'}</div></div>`}).join('')}
+/* ---- living fleet canvas: agents as glowing orbs, busy ones stream particles to a hub core ---- */
+const fleetViz={raf:0,cv:null,ctx:null,nodes:[],parts:[],t:0,
+ start(cv){if(!cv)return;this.cv=cv;this.ctx=cv.getContext('2d');this.sync(agents);cancelAnimationFrame(this.raf);const loop=()=>{this.step();this.raf=requestAnimationFrame(loop)};this.raf=requestAnimationFrame(loop)},
+ stop(){cancelAnimationFrame(this.raf);this.raf=0},
+ sync(ags){const on=(ags||[]).filter(a=>a.online);const hosts=[...new Set(on.map(a=>a.host||'?'))];
+  this.nodes=on.map((a,i)=>{const prev=this.nodes.find(n=>n.name===a.name);return{name:a.name,kind:a.kind,busy:a.status==='busy',host:a.host||'?',hi:hosts.indexOf(a.host||'?'),hn:hosts.length,x:prev?prev.x:0,y:prev?prev.y:0,ph:prev?prev.ph:Math.random()*6.28}})},
+ col(k){const m={claude:'#f97316',codex:'#14b8a6',api:'#a78bfa',kimi:'#ec4899',command:'#38bdf8',cursor:'#e2e8f0',fake:'#6b7280'};return m[k]||'#8b93a5'},
+ step(){const cv=this.cv,ctx=this.ctx;if(!cv||!ctx)return;const dpr=Math.min(2,window.devicePixelRatio||1);const w=cv.clientWidth,h=cv.clientHeight;if(cv.width!==w*dpr||cv.height!==h*dpr){cv.width=w*dpr;cv.height=h*dpr}ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);this.t+=1;
+  const cx=w/2,cy=h/2,busyN=this.nodes.filter(n=>n.busy).length;
+  // hub core
+  const cr=14+busyN*2+Math.sin(this.t/22)*2;const g=ctx.createRadialGradient(cx,cy,0,cx,cy,cr*3);g.addColorStop(0,`rgba(123,162,255,${.35+busyN*.05})`);g.addColorStop(1,'rgba(123,162,255,0)');ctx.fillStyle=g;ctx.beginPath();ctx.arc(cx,cy,cr*3,0,6.29);ctx.fill();ctx.fillStyle='#7aa2ff';ctx.beginPath();ctx.arc(cx,cy,cr,0,6.29);ctx.fill();
+  // place + draw nodes on an ellipse, clustered by host
+  const N=this.nodes.length||1;this.nodes.forEach((n,i)=>{const ang=(i/N)*6.283-1.57;const rx=w*0.36,ry=h*0.32;const tx=cx+Math.cos(ang)*rx,ty=cy+Math.sin(ang)*ry;n.x=n.x?n.x+(tx-n.x)*.08:tx;n.y=n.y?n.y+(ty-n.y)*.08:ty;n.ph+=n.busy?.08:.03;
+   if(n.busy){ctx.strokeStyle='rgba(123,162,255,.12)';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(n.x,n.y);ctx.lineTo(cx,cy);ctx.stroke();if(this.t%6===0&&this.parts.length<160)this.parts.push({x:n.x,y:n.y,c:this.col(n.kind),p:0})}
+   const pulse=n.busy?2.5+Math.sin(n.ph)*1.5:1;const R=n.busy?7:5;const col=this.col(n.kind);
+   const gg=ctx.createRadialGradient(n.x,n.y,0,n.x,n.y,R+pulse+8);gg.addColorStop(0,col+(n.busy?'cc':'66'));gg.addColorStop(1,col+'00');ctx.fillStyle=gg;ctx.beginPath();ctx.arc(n.x,n.y,R+pulse+8,0,6.29);ctx.fill();
+   ctx.fillStyle=col;ctx.beginPath();ctx.arc(n.x,n.y,R,0,6.29);ctx.fill();
+   ctx.fillStyle=n.kind==='cursor'?'#111':'#fff';ctx.font='700 9px '+getComputedStyle(document.body).fontFamily;ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(initials(n.name),n.x,n.y)});
+  // particles flow to the core
+  this.parts=this.parts.filter(p=>p.p<1);this.parts.forEach(p=>{p.p+=.02;const nx=p.x+(cx-p.x)*p.p,ny=p.y+(cy-p.y)*p.p;ctx.globalAlpha=1-p.p;ctx.fillStyle=p.c;ctx.beginPath();ctx.arc(nx,ny,2,0,6.29);ctx.fill();ctx.globalAlpha=1});
+  if(this.t%15===0){const lead=$('#fleetlead'),beat=$('#fleetbeat');if(lead)lead.textContent=busyN?`${busyN} 機が稼働中 — 中央のハブに集約`:'全機待機中';if(beat)beat.innerHTML=`<span><b>${this.nodes.length}</b> 機オンライン</span><span><b>${busyN}</b> 稼働</span>`}
+ }};
+document.addEventListener('visibilitychange',()=>{if(document.hidden)fleetViz.stop();else if(fleetViz.cv&&location.pathname==='/')fleetViz.start(fleetViz.cv)});
 function renderRecipes(){$('#recipes').innerHTML=RECIPES.map(([k,n,d])=>`<div class="rc ${recipe===k?'sel':''}" onclick="recipe='${k}';renderRecipes();updateForm()"><b>${n}</b><span>${d}</span></div>`).join('')}
 function updateForm(){$('#synthrow').style.display=(recipe==='review_panel'||recipe==='team')?'flex':'none';$('#synthlabel').textContent=recipe==='team'?'統合役（分担も決める。Claude / Codex 推奨）':'統合役（最終回答をまとめる人。Claude / Codex 推奨）';$('#anglesrow').style.display=recipe==='review_panel'?'flex':'none';const sy=$('#synth');const cur=sy.value;sy.innerHTML=selected.map(n=>`<option value="${n}">${n}</option>`).join('');if(selected.includes(cur))sy.value=cur;
  $('#picked').innerHTML=selected.length?selected.map(n=>`<span class="chip">${av(n)}${esc(n)}${modelSel(n)}<a href="#" onclick="toggleAgent('${jesc(n)}');return false">✕</a></span>`).join(''):'<span class="tiny">まだ誰も選ばれていません</span>';
  const sched=$('#schedon')&&$('#schedon').checked;if($('#schedint'))$('#schedint').style.display=sched?'flex':'none';
- const need=(recipe==='review_panel'||recipe==='team')?2:1;$('#start').disabled=selected.length<need;if($('#start'))$('#start').textContent=sched?'⏰ 定期登録':'🚀 開始';$('#hint').textContent=selected.length<need?`あと ${need-selected.length} 人選んでください`:(sched?'この課題を定期実行に登録します':(recipe==='single'?`${selected[0]} に頑みます`:`${selected.length} 人で実行します`))}
+ const need=(recipe==='review_panel'||recipe==='team')?2:1;$('#start').disabled=selected.length<need;if($('#start'))$('#start').textContent=sched?'⏰ 定期登録':'🚀 開始';$('#hint').textContent=selected.length<need?`あと ${need-selected.length} 人選んでください`:(sched?'この課題を定期実行に登録します':(recipe==='single'?`${selected[0]} に頼みます`:`${selected.length} 人で実行します`))}
 function toggleAgent(n){const i=selected.indexOf(n);if(i>=0)selected.splice(i,1);else selected.push(n);renderAgents();updateForm()}
 async function forgetAgent(n){if(!confirm(n+' を一覧から消しますか？'))return;await api('/api/agents/'+encodeURIComponent(n)+'/delete',{});agents=(await api('/api/agents')).agents;renderAgents();toast('消しました')}
 let agentsKey='';
@@ -201,7 +251,7 @@ let RUN=null,MSGS=[],lastId=0,view='cols';
 const pinned={};const atBottom=el=>el.scrollHeight-el.scrollTop-el.clientHeight<40;
 document.addEventListener('scroll',e=>{const el=e.target;if(el&&el.classList&&el.classList.contains('body')){const col=el.closest('.col');if(col&&col.dataset.task)pinned[col.dataset.task]=atBottom(el)}},true);
 function keepScroll(fn){const saved={};document.querySelectorAll('.col[data-task] .body').forEach(el=>{saved[el.closest('.col').dataset.task]=el.scrollTop});fn();document.querySelectorAll('.col[data-task] .body').forEach(el=>{const id=el.closest('.col').dataset.task;if(pinned[id]===false&&saved[id]!=null)el.scrollTop=saved[id];else el.scrollTop=el.scrollHeight})}
-async function showRun(id){childrenLoaded=false;bodyKey='';agents=(await api('/api/agents')).agents;const j=await api('/api/runs/'+id);RUN=j.run;MSGS=(await api(`/api/runs/${id}/messages`)).messages;lastId=MSGS.length?MSGS[MSGS.length-1].id:0;view=RUN.status==='done'?'results':'cols';
+async function showRun(id){fleetViz.stop();childrenLoaded=false;bodyKey='';agents=(await api('/api/agents')).agents;const j=await api('/api/runs/'+id);RUN=j.run;MSGS=(await api(`/api/runs/${id}/messages`)).messages;lastId=MSGS.length?MSGS[MSGS.length-1].id:0;view=RUN.status==='done'?'results':'cols';
  const pr=RUN.spec.parent_run;const prOk=typeof pr==='string'&&/^run_[0-9a-f]+$/.test(pr);
  $('#crumb').innerHTML=`/ <a href="/" onclick="event.preventDefault();go('/')">missions</a> / ${prOk?`<a href="/runs/${pr}" onclick="event.preventDefault();go('/runs/${pr}')">親ミッション</a> / `:''}${esc(RUN.title.slice(0,40))}`;
  $('#app').innerHTML=`<div class="card"><div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><h2 style="font-size:17px;flex:1 1 300px">${esc(RUN.title)}</h2>${pill(RUN.status)}${RUN.status==='running'?'<button class="ghost" id="cancel">中止</button>':''}</div>

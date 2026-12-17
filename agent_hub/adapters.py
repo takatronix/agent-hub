@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 from pathlib import Path
 from typing import Any, Iterator
@@ -171,10 +173,64 @@ def _claude_like_events(proc: subprocess.Popen, res: AdapterResult) -> Iterator[
 # ---------------------------------------------------------------------------
 # codex exec --json
 # ---------------------------------------------------------------------------
+CODEX_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "ultra")
+
+
+def codex_model_args(cfg: dict[str, Any]) -> list[str]:
+    """`--model` / reasoning-effort flags for `codex exec`.
+
+    cfg.model may carry an effort suffix: "gpt-6-astra@ultra" ->
+    `--model gpt-6-astra -c model_reasoning_effort="ultra"`. cfg.reasoning_effort sets the effort
+    when the model string has none (one of CODEX_EFFORTS; anything else is passed through as-is).
+    A per-task model override (task meta.model) therefore also carries its own effort.
+    """
+    model = str(cfg.get("model") or "").strip()
+    effort = str(cfg.get("reasoning_effort") or "").strip()
+    if "@" in model:
+        model, _, suffix = model.partition("@")
+        effort = suffix.strip() or effort
+    args: list[str] = []
+    if model:
+        args += ["--model", model]
+    if effort:
+        args += ["-c", f'model_reasoning_effort="{effort}"']
+    return args
+
+
+def codex_default_model(cfg: dict[str, Any]) -> str:
+    """Model `codex exec` uses when we pass none: top-level `model` (+ `model_reasoning_effort`) of
+    $CODEX_HOME/config.toml, rendered as "model" or "model@effort". "" if unknown."""
+    home = (cfg.get("env") or {}).get("CODEX_HOME") or os.environ.get("CODEX_HOME") or "~/.codex"
+    path = Path(os.path.expanduser(os.path.expandvars(home))) / "config.toml"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    model = effort = ""
+    for line in text.splitlines():
+        if line.lstrip().startswith("["):  # only the top-level table; ignore [profiles.*] etc.
+            break
+        m = re.match(r'^\s*model\s*=\s*"([^"]+)"', line)
+        if m:
+            model = m.group(1)
+        m = re.match(r'^\s*model_reasoning_effort\s*=\s*"([^"]+)"', line)
+        if m:
+            effort = m.group(1)
+    return f"{model}@{effort}" if model and effort else model
+
+
+DEFAULT_MODEL_PROBES = {"codex": codex_default_model}
+
+
+def default_model(kind: str, cfg: dict[str, Any]) -> str:
+    """Best-effort: the model an agent without cfg.model will actually run (for heartbeat meta / UI)."""
+    probe = DEFAULT_MODEL_PROBES.get(kind)
+    return probe(cfg) if probe else ""
+
+
 def run_codex(prompt: str, workdir: str | None, cfg: dict[str, Any], res: AdapterResult) -> Iterator[dict[str, Any]]:
     cmd = [cfg.get("bin", "codex"), "exec", "--json", "--skip-git-repo-check"]
-    if cfg.get("model"):
-        cmd += ["--model", cfg["model"]]
+    cmd += codex_model_args(cfg)
     if cfg.get("sandbox", "workspace-write"):
         cmd += ["--sandbox", cfg.get("sandbox", "workspace-write")]
     if cfg.get("bypass_sandbox"):
@@ -510,6 +566,56 @@ def run_kimi(prompt: str, workdir: str | None, cfg: dict[str, Any], res: Adapter
         yield {"role": "stderr", "content": "\n".join(errs[-60:]), "data": {}}
 
 
+# ---------------------------------------------------------------------------
+# webhook: hand the task to a remote bot that only acknowledges the POST and works asynchronously.
+# The bot returns its answer with the MCP tool `submit_result` (POST /mcp), which settles the task on the hub;
+# the runner's watcher then sees the task is no longer running and sets res.cancelled, which ends the wait here.
+# cfg: url, secret_env (or secret), timeout (seconds to wait for the answer)
+# ---------------------------------------------------------------------------
+WEBHOOK_REPLY = (
+    "prompt の依頼を実行し、終わったら agent-hub の MCP ツール submit_result を "
+    "task_id と result(最終回答の全文)で 1 回だけ呼んでください。できなかったときは result の代わりに error に理由を入れてください。"
+)
+
+
+def run_webhook(prompt: str, workdir: str | None, cfg: dict[str, Any], res: AdapterResult) -> Iterator[dict[str, Any]]:
+    import urllib.request
+
+    url = cfg.get("url")
+    if not url:
+        raise ValueError("webhook adapter: no url")
+    env_name = cfg.get("secret_env") or "WEBHOOK_SECRET"
+    secret = cfg.get("secret") or os.environ.get(env_name, "")
+    if not secret:
+        raise ValueError(f"webhook adapter: no secret (set {env_name} in ~/.agent-hub/runner.env)")
+    timeout = float(cfg.get("timeout", 1800))
+    body = {"task_id": cfg["task_id"], "prompt": prompt, "instructions": WEBHOOK_REPLY}
+    req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", f"Bearer {secret}")
+    yield {"role": "system", "content": f"POST webhook, waiting up to {timeout:.0f}s for submit_result", "data": {}}
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            status = resp.status
+            resp.read()
+    except urllib.error.HTTPError as e:
+        yield {"role": "stderr", "content": f"webhook HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:1000]}", "data": {}}
+        res.exit_code = 1
+        return
+    except OSError as e:  # URLError, timeouts
+        yield {"role": "stderr", "content": f"webhook unreachable: {e}", "data": {}}
+        res.exit_code = 1
+        return
+    yield {"role": "system", "content": f"webhook accepted (HTTP {status})", "data": {}}
+    deadline = time.time() + timeout
+    while not res.cancelled:
+        if time.time() >= deadline:
+            yield {"role": "stderr", "content": f"no submit_result within {timeout:.0f}s", "data": {}}
+            res.exit_code = 1
+            return
+        time.sleep(0.5)
+
+
 def loads_safe(text: str) -> Any:
     try:
         return json.loads(text)
@@ -517,7 +623,7 @@ def loads_safe(text: str) -> Any:
         return text
 
 
-ADAPTERS = {"claude": run_claude, "cursor": run_cursor, "codex": run_codex, "kimi": run_kimi, "command": run_command, "api": run_api, "fake": run_fake}
+ADAPTERS = {"claude": run_claude, "cursor": run_cursor, "codex": run_codex, "kimi": run_kimi, "command": run_command, "api": run_api, "webhook": run_webhook, "fake": run_fake}
 
 
 def _tool_summary(name: Any, inp: Any) -> str:

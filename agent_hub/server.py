@@ -15,7 +15,9 @@ from urllib.parse import parse_qs, urlsplit
 
 from .recipes import Orchestrator
 from . import league
+from . import mcp_server
 from .notify import Notifier
+from .client import HubClient
 from .store import Store
 from .util import load_dotenv, now_iso
 from . import ui
@@ -32,10 +34,13 @@ class Hub:
     """Shared state for all request handler threads."""
 
     def __init__(self, store: Store, token: str | None, read_token: str | None, reaper: bool = True,
-                 scheduler: bool = True, notifier: Notifier | None = None):
+                 scheduler: bool = True, notifier: Notifier | None = None, mcp_token: str | None = None,
+                 mcp_max_wait: float = 45.0):
         self.store = store
         self.token = token or None
         self.read_token = read_token or None
+        self.mcp_token = mcp_token or None      # extra token accepted only by POST /mcp (remote MCP clients such as Grok)
+        self.mcp_max_wait = mcp_max_wait        # cap on blocking MCP tool calls over HTTP (seconds)
         self.orch = Orchestrator(store)
         self.notifier = notifier or Notifier()
         self.subscribers: list[tuple[str | None, queue.Queue]] = []
@@ -172,6 +177,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self._dispatch("POST")
 
+    def do_DELETE(self) -> None:
+        self._dispatch("DELETE")
+
     def _dispatch(self, method: str) -> None:
         url = urlsplit(self.path)
         path, query = url.path, parse_qs(url.query)
@@ -180,7 +188,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not self._authorized(method, path, query):
                 raise ApiError(401, "unauthorized")
-            if path.startswith("/api/"):
+            if path == "/mcp":
+                self._mcp(method)
+            elif path.startswith("/api/"):
                 self._api(method, path, query)
             elif method == "GET":
                 self._html(path, query)
@@ -206,6 +216,8 @@ class Handler(BaseHTTPRequestHandler):
         if hub.token is None:
             return True
         if presented == hub.token:
+            return True
+        if path == "/mcp" and hub.mcp_token and presented == hub.mcp_token:
             return True
         if is_read and hub.read_token and presented == hub.read_token:
             return True
@@ -238,6 +250,34 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _empty(self, status: int, **headers: str) -> None:
+        self.send_response(status)
+        for k, v in headers.items():
+            self.send_header(k.replace("_", "-"), v)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    # -- MCP over HTTP (Streamable HTTP, stateless, JSON responses) ----------
+    def _mcp(self, method: str) -> None:
+        """Same tools as bin/hub-mcp, served at POST /mcp for remote MCP clients (Grok の Connect Apps など).
+        No server-initiated stream: GET answers 405, DELETE (session close) 405 since there are no sessions."""
+        if method != "POST":
+            return self._empty(405, Allow="POST")
+        raw = getattr(self, "_raw_body", b"")
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else None
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            return self._json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"parse error: {e}"}}, 400)
+        msgs = data if isinstance(data, list) else [data]
+        if not msgs or any(not isinstance(m, dict) for m in msgs):
+            return self._json({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}, 400)
+        port = self.server.server_address[1]
+        client = HubClient(url=f"http://127.0.0.1:{port}", token=self.hub.token)
+        out = [r for r in (mcp_server.handle(m, max_wait=self.hub.mcp_max_wait, client=client) for m in msgs) if r is not None]
+        if not out:
+            return self._empty(202)
+        return self._json(out if isinstance(data, list) else out[0])
 
     # -- HTML ---------------------------------------------------------------
     def _html(self, path: str, query: dict) -> None:
@@ -457,10 +497,11 @@ def main() -> None:
     load_dotenv()
     host = os.environ.get("HUB_HOST", "127.0.0.1")
     port = int(os.environ.get("PORT") or os.environ.get("HUB_PORT") or 8765)
-    data_dir = Path(os.environ.get("HUB_DATA_DIR") or Path.home() / ".agent-hub")
+    data_dir = Path(os.environ.get("HUB_DATA_DIR") or Path.home() / ".agent-hub").expanduser()
     store = Store(data_dir / "hub.sqlite3", data_dir / "artifacts")
     notifier = Notifier(os.environ.get("HUB_PUBLIC_URL"), os.environ.get("HUB_NTFY_URL"))
-    hub = Hub(store, os.environ.get("HUB_TOKEN"), os.environ.get("HUB_READ_TOKEN"), notifier=notifier)
+    hub = Hub(store, os.environ.get("HUB_TOKEN"), os.environ.get("HUB_READ_TOKEN"), notifier=notifier,
+              mcp_token=os.environ.get("HUB_MCP_TOKEN"), mcp_max_wait=float(os.environ.get("HUB_MCP_MAX_WAIT") or 45))
     srv = make_server(host, port, hub)
     print(f"agent-hub listening on http://{host}:{port}  (data: {data_dir}, auth: {'token' if hub.token else 'OPEN'})", flush=True)
     try:

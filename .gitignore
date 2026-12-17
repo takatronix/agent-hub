@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 .env
 runner.json
+!examples/runner.json
 *.sqlite3*
 artifacts/
 .venv/
