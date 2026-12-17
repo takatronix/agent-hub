@@ -260,7 +260,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- MCP over HTTP (Streamable HTTP, stateless, JSON responses) ----------
     def _mcp(self, method: str) -> None:
-        """Same 11 tools as bin/hub-mcp, served at POST /mcp for remote MCP clients (Grok の Connect Apps など).
+        """Same tools as bin/hub-mcp, served at POST /mcp for remote MCP clients (Grok の Connect Apps など).
         No server-initiated stream: GET answers 405, DELETE (session close) 405 since there are no sessions."""
         if method != "POST":
             return self._empty(405, Allow="POST")

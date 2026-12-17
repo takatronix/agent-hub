@@ -44,7 +44,7 @@ agent_hub/
   runner.py     Runner デーモン: claim → adapter 実行 → transcript POST → finish
   adapters.py   CLI/API ごとの変換器: claude / cursor / codex / kimi / command / api / fake
   client.py     HubClient: urllib の薄い HTTP クライアント（Runner / hubctl / MCP 共通）
-  mcp_server.py stdio MCP サーバ（JSON-RPC を手書き。11 ツール）
+  mcp_server.py stdio MCP サーバ（JSON-RPC を手書き。12 ツール）
   cli.py        hubctl（8 サブコマンド）
   ui.py         INDEX_HTML 1 本（vanilla JS の SPA。CSS/JS 込みで Python 文字列）
   util.py       now_iso / new_id / dumps / loads / load_dotenv / truncate

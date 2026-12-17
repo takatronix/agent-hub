@@ -204,6 +204,18 @@ OpenAI 互換の `POST {base_url}/chat/completions` を `stream: true` で呼び
 }
 ```
 
+### `webhook`
+
+外部の bot に HTTP で仕事を渡す。相手は受付だけを即返し、終わったら MCP ツール `submit_result`（`POST /mcp`）で答えを返す。プロンプトは外部サービスへ送られる。
+
+| キー | 型 | 既定値 | 説明 |
+|---|---|---|---|
+| `url` | string | なし（必須） | Webhook の URL。`{"task_id","prompt","instructions"}` を POST する |
+| `secret_env` | string | `WEBHOOK_SECRET` | `Authorization: Bearer` に使う秘密の値の環境変数名。値は `~/.agent-hub/runner.env` に置く |
+| `timeout` | number | `1800` | 答えを待つ秒数。過ぎると failed になり、遅れて届いた答えは記録しない |
+
+`submit_result` で終わらせられるのは、種別が `webhook` のエージェントの実行中の task だけ。
+
 ### `command`
 
 任意の CLI をつなぐ汎用アダプタ。専用アダプタを書く前に、まずこれで試す。

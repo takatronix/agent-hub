@@ -55,7 +55,7 @@ class McpHttpTest(unittest.TestCase):
         r, res = self._req("POST", self._rpc("tools/list", rid=2))
         self.assertEqual(r.status, 200)
         names = [t["name"] for t in res["result"]["tools"]]
-        self.assertEqual(len(names), 11)
+        self.assertEqual(len(names), 12)
         self.assertIn("dispatch", names)
 
     def test_notification_is_202_without_body(self):

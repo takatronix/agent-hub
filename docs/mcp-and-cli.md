@@ -66,7 +66,7 @@ MCP の tool 成功結果は text content 1 件。text は次のように整形�
 
 `summary` は最大 20,000 文字。待機系の `timeout` は run を cancel せず、期限時点の `running` summary を返す。待機中は 5 秒間隔で Hub を poll する。`url` は Claude Code がユーザーに run URL を報告するためのもの。
 
-### 全 11 ツール
+### 全 12 ツール
 
 表中の「省略時」は MCP schema 自体の default annotation ではなく、実装が適用する値。
 
@@ -277,7 +277,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' '{"js
 
 ## リモート MCP（HTTP）— Grok など
 
-Hub 本体が `POST /mcp` で同じ 11 ツールを **Streamable HTTP**（セッションなし・応答は JSON）で出す。stdio の `bin/hub-mcp` を立てられないクライアント（Grok の Connect Apps、ブラウザ上の AI など）はこちらにつなぐ。
+Hub 本体が `POST /mcp` で同じ 12 ツールを **Streamable HTTP**（セッションなし・応答は JSON）で出す。stdio の `bin/hub-mcp` を立てられないクライアント（Grok の Connect Apps、ブラウザ上の AI など）はこちらにつなぐ。
 
 | | stdio（`bin/hub-mcp`） | HTTP（`POST /mcp`） |
 |---|---|---|
