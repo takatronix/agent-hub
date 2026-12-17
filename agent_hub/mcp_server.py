@@ -140,6 +140,26 @@ def t_leaderboard(a: dict[str, Any]) -> Any:
     return _client().get("/api/leaderboard")["leaderboard"]
 
 
+def t_submit_result(a: dict[str, Any]) -> Any:
+    """Settle a running task of a webhook agent. Limited to that kind: POST /mcp is reachable from the internet,
+    and its token must not be able to forge the answers of the other agents."""
+    c = _client()
+    result, error = (a.get("result") or "").strip(), (a.get("error") or "").strip()
+    if not result and not error:
+        raise ValueError("result or error is required")
+    task = c.get(f"/api/tasks/{a['task_id']}")["task"]
+    kinds = {x["name"]: x["kind"] for x in c.get("/api/agents")["agents"]}
+    if kinds.get(task["agent"]) != "webhook":
+        raise ValueError(f"task {task['id']} does not belong to a webhook agent")
+    if task["status"] != "running":
+        raise ValueError(f"task {task['id']} is already {task['status']}; the answer was not recorded")
+    c.post("/api/messages", {"items": [{"task_id": task["id"], "actor": task["agent"],
+                                        "role": "assistant" if result else "stderr", "content": result or error, "data": {}}]})
+    done = c.post(f"/api/tasks/{task['id']}/finish", {"status": "done" if result else "failed", "result": result or None,
+                                                      "error": None if result else error, "meta": {"kind": "webhook"}})["task"]
+    return {"task_id": done["id"], "recorded": done["status"]}
+
+
 AGENT_ARR = {"type": "array", "items": {"type": "string"}}
 TOOLS: list[tuple[str, str, dict[str, Any], Callable[[dict[str, Any]], Any]]] = [
     ("list_agents", "List agents currently online on the hub (name, kind, host).",
@@ -177,6 +197,10 @@ TOOLS: list[tuple[str, str, dict[str, Any], Callable[[dict[str, Any]], Any]]] = 
      {"type": "object", "properties": {"prompt": {"type": "string"}, "category": {"type": "string", "enum": league.CATEGORIES}, "k": {"type": "integer"}}}, t_recommend_agents),
     ("leaderboard", "Per-agent, per-category scores from anonymous reviews (avg score, times judged best, times adopted).",
      {"type": "object", "properties": {}}, t_leaderboard),
+    ("submit_result", "For webhook agents only: return the final answer of a task you received by webhook. Call once with task_id and result (or error).",
+     {"type": "object", "required": ["task_id"], "properties": {
+         "task_id": {"type": "string"}, "result": {"type": "string", "description": "the complete final answer"},
+         "error": {"type": "string", "description": "why the task could not be done (instead of result)"}}}, t_submit_result),
     ("list_runs", "List recent runs.", {"type": "object", "properties": {"project": {"type": "string"}, "limit": {"type": "integer"}}}, t_list_runs),
 ]
 

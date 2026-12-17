@@ -11,7 +11,7 @@ Runner は各マシンで常駐し、Hub から自分宛の task を long-poll �
 - [設定ファイルの選択と優先順位](#設定ファイルの選択と優先順位)
 - [`runner.json` トップレベルの全キー](#runnerjson-トップレベルの全キー)
 - [エージェント共通キー](#エージェント共通キー)
-- [アダプタ一覧](#アダプタ一覧) — [claude](#claude) / [codex](#codex) / [api](#api) / [command](#command) / [kimi](#kimi) / [cursor](#cursor) / [grok](#grok) / [fake](#fake)
+- [アダプタ一覧](#アダプタ一覧) — [claude](#claude) / [codex](#codex) / [api](#api) / [command](#command) / [kimi](#kimi) / [cursor](#cursor) / [grok](#grok) / [webhook](#webhook) / [fake](#fake)
 - [fake で配線を確認する](#fake-で配線を確認する)
 - [実行結果と失敗判定](#実行結果と失敗判定)
 - [`examples/runner.json` の方針](#examplesrunnerjson-の方針)
@@ -81,7 +81,7 @@ HUB_URL=http://127.0.0.1:8765 HUB_TOKEN=change-me-write-token \
 | キー | 型 | 既定値 | 対象・説明 |
 |---|---|---|---|
 | `name` | string | なし（必須） | Hub 上の一意な宛先名。Runner は起動時に検証しないため、**Hub 全体で重複させない** |
-| `kind` | string | `command` | `claude` / `codex` / `api` / `command` / `kimi` / `cursor` / `grok` / `fake` のいずれか。未知の値は task 実行時に失敗する |
+| `kind` | string | `command` | `claude` / `codex` / `api` / `command` / `kimi` / `cursor` / `grok` / `webhook` / `fake` のいずれか。未知の値は task 実行時に失敗する |
 | `description` | string | なし | heartbeat の `meta` に載る、人向けの説明。実行内容には影響しない |
 | `model` | string | アダプタ依存 | `claude` / `codex` / `api` / `kimi` / `cursor` / `grok` のモデル指定。heartbeat の `meta` にも載り、UI の配役プロフィールに使われる。`codex` は未指定でも `~/.codex/config.toml` の既定モデルを検出して `meta.model` に載せる（`meta.model_source: "cli-config"`） |
 | `env` | object<string,string> | `{}` | `claude` / `codex` / `command` / `kimi` / `cursor` / `grok` のサブプロセスへ追加する環境変数。値の `$VAR` と `~` を展開する。`api` はこのキーを使わない |
@@ -204,6 +204,18 @@ OpenAI 互換の `POST {base_url}/chat/completions` を `stream: true` で呼び
   "price_out": 6.0
 }
 ```
+
+### `webhook`
+
+外部の bot に HTTP で仕事を渡す。相手は受付だけを即返し、終わったら MCP ツール `submit_result`（`POST /mcp`）で答えを返す。プロンプトは外部サービスへ送られる。
+
+| キー | 型 | 既定値 | 説明 |
+|---|---|---|---|
+| `url` | string | なし（必須） | Webhook の URL。`{"task_id","prompt","instructions"}` を POST する |
+| `secret_env` | string | `WEBHOOK_SECRET` | `Authorization: Bearer` に使う秘密の値の環境変数名。値は `~/.agent-hub/runner.env` に置く |
+| `timeout` | number | `1800` | 答えを待つ秒数。過ぎると failed になり、遅れて届いた答えは記録しない |
+
+`submit_result` で終わらせられるのは、種別が `webhook` のエージェントの実行中の task だけ。
 
 ### `command`
 

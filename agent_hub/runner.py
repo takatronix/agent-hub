@@ -134,7 +134,7 @@ class AgentWorker(threading.Thread):
                 log(f"[{self.name_}] message flush failed: {e}")
             last_flush = time.time()
 
-        cfg = {**self.cfg, "name": self.name_}
+        cfg = {**self.cfg, "name": self.name_, "task_id": task["id"]}
         if task["meta"].get("model"):
             cfg["model"] = task["meta"]["model"]
         if task["meta"].get("resume_session"):

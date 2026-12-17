@@ -68,7 +68,7 @@ git clone <this repo> ~/agent-hub && cd ~/agent-hub
 deploy/install-runner.sh http://<hub-tailscale-ip>:8765 <HUB_TOKEN>
 ```
 
-Hub / Runner の導入・常駐化・複数アカウントは [docs/setup.md](docs/setup.md)、`runner.json` のエージェント定義（種別 `claude` / `codex` / `api` / `command` / `kimi` / `cursor` / `grok` / `fake`）は [docs/agents.md](docs/agents.md)。
+Hub / Runner の導入・常駐化・複数アカウントは [docs/setup.md](docs/setup.md)、`runner.json` のエージェント定義（種別 `claude` / `codex` / `api` / `command` / `kimi` / `cursor` / `grok` / `webhook` / `fake`）は [docs/agents.md](docs/agents.md)。
 
 ## Claude Code から使う（MCP）
 
@@ -77,9 +77,9 @@ claude mcp add --scope user agent-hub \
   -e HUB_URL=http://<hub>:8765 -e HUB_TOKEN=<HUB_TOKEN> -- ~/agent-hub/bin/hub-mcp
 ```
 
-ツール（11）: `list_agents` / `dispatch` / `team` / `review_panel` / `parallel` / `get_run` / `wait_run` / `get_task_transcript` / `list_runs` / `recommend_agents` / `leaderboard`
+ツール（12）: `list_agents` / `dispatch` / `team` / `review_panel` / `parallel` / `get_run` / `wait_run` / `get_task_transcript` / `list_runs` / `recommend_agents` / `leaderboard` / `submit_result`（Webhook 型の bot が答えを返す用）
 
-同じ 11 ツールは Hub 本体の **`POST /mcp`（Streamable HTTP）** でも出している。Grok の「Connect Apps → MCP サーバーを追加」のようなリモート MCP クライアントは、こちらに URL と `Authorization: Bearer <HUB_MCP_TOKEN>` ヘッダーでつなぐ。手順は [docs/mcp-and-cli.md](docs/mcp-and-cli.md#リモート-mcphttp--grok-など)。
+同じ 12 ツールは Hub 本体の **`POST /mcp`（Streamable HTTP）** でも出している。Grok の「Connect Apps → MCP サーバーを追加」のようなリモート MCP クライアントは、こちらに URL と `Authorization: Bearer <HUB_MCP_TOKEN>` ヘッダーでつなぐ。手順は [docs/mcp-and-cli.md](docs/mcp-and-cli.md#リモート-mcphttp--grok-など)。
 
 > SLAM のループクロージャが失敗する件、`review_panel` で claude-aspa1, codex-aspa1, kimi-aspa1 に解かせて相互レビューさせて。workdir は /home/aspa1/aspa-navigation。
 
@@ -132,10 +132,10 @@ GET  /api/stream?run_id=                           ← SSE (run / task / message
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | 責務分担・データモデル・Task のライフサイクル・用語集 |
 | [docs/setup.md](docs/setup.md) | Hub / Runner の導入、`.env` 全キー、systemd / macOS 常駐、複数アカウント、運用、トラブルシュート |
-| [docs/agents.md](docs/agents.md) | `runner.json` 全キーとアダプタ種別（claude / codex / api / command / kimi / cursor / grok / fake）、`fake` での配線確認 |
+| [docs/agents.md](docs/agents.md) | `runner.json` 全キーとアダプタ種別（claude / codex / api / command / kimi / cursor / grok / webhook / fake）、`fake` での配線確認 |
 | [docs/recipes.md](docs/recipes.md) | single / parallel / review_panel / team のフェーズ遷移・spec・失敗条件、auto_angles、リーグ（採点・leaderboard・recommend） |
 | [docs/api.md](docs/api.md) | HTTP 全ルートの表と実レスポンス例、認証、SSE イベント |
-| [docs/mcp-and-cli.md](docs/mcp-and-cli.md) | MCP 全 11 ツールの引数／返り値、`hubctl` 全サブコマンド |
+| [docs/mcp-and-cli.md](docs/mcp-and-cli.md) | MCP 全 12 ツールの引数／返り値、`hubctl` 全サブコマンド |
 | [docs/development.md](docs/development.md) | コードマップ、処理の流れ、テスト、拡張手順、規約 |
 
 ## テスト
