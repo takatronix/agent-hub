@@ -10,7 +10,7 @@ INDEX_HTML = r"""<!doctype html>
 <style>
 :root{--bg:#0b0d12;--bg2:#12151c;--card:#161a23;--card2:#1c212c;--line:#262c39;--fg:#e8ebf1;--mut:#8b93a5;--dim:#5c6478;
  --acc:#5b8cff;--acc2:#8b5cf6;--ok:#22c55e;--bad:#ef4444;--warn:#f59e0b;
- --claude:#f97316;--codex:#14b8a6;--api:#a78bfa;--kimi:#ec4899;--command:#38bdf8;--cursor:#e2e8f0;--fake:#6b7280;--hub:#94a3b8;
+ --claude:#f97316;--codex:#14b8a6;--api:#a78bfa;--kimi:#ec4899;--grok:#facc15;--command:#38bdf8;--cursor:#e2e8f0;--fake:#6b7280;--hub:#94a3b8;
  --r:16px;--sans:"Inter","Noto Sans JP",-apple-system,"Hiragino Sans",system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,Menlo,monospace}
 :root[data-theme="light"]{--bg:#f4f6fb;--bg2:#ffffff;--card:#ffffff;--card2:#f1f4fa;--line:#e2e6ef;--fg:#141824;--mut:#606a7e;--dim:#9aa3b5}
 .theme{cursor:pointer;font-size:15px;opacity:.7;transition:.2s;user-select:none}.theme:hover{opacity:1;transform:rotate(20deg)}
@@ -48,8 +48,8 @@ button.ghost{background:transparent;border:1px solid var(--line);color:var(--fg)
 .av{width:32px;height:32px;border-radius:10px;display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;color:#fff;flex:none;position:relative;box-shadow:inset 0 -6px 12px rgba(0,0,0,.25)}
 .ag .nm{font-weight:600;font-size:13px;line-height:1.25}.ag .ds{font-size:11px;color:var(--mut)}.ag .chk{margin-left:auto;font-size:12px;color:var(--acc);font-weight:700;animation:pop .3s both}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--dim);display:inline-block;margin-left:auto;flex:none}.dot.on{background:var(--ok)}.dot.busy{background:var(--warn);animation:beat 1.2s infinite}
-.c-claude{background:var(--claude)}.c-codex{background:var(--codex)}.c-api{background:var(--api)}.c-kimi{background:var(--kimi)}.c-command{background:var(--command)}.c-cursor{background:var(--cursor);color:#111}.c-fake{background:var(--fake)}.c-hub{background:var(--hub)}
-.t-claude{color:var(--claude)}.t-codex{color:var(--codex)}.t-api{color:var(--api)}.t-kimi{color:var(--kimi)}.t-command{color:var(--command)}.t-cursor{color:var(--cursor)}.t-fake{color:var(--fake)}.t-hub{color:var(--hub)}
+.c-claude{background:var(--claude)}.c-codex{background:var(--codex)}.c-api{background:var(--api)}.c-kimi{background:var(--kimi)}.c-grok{background:var(--grok);color:#111}.c-command{background:var(--command)}.c-cursor{background:var(--cursor);color:#111}.c-fake{background:var(--fake)}.c-hub{background:var(--hub)}
+.t-claude{color:var(--claude)}.t-codex{color:var(--codex)}.t-api{color:var(--api)}.t-kimi{color:var(--kimi)}.t-grok{color:var(--grok)}.t-command{color:var(--command)}.t-cursor{color:var(--cursor)}.t-fake{color:var(--fake)}.t-hub{color:var(--hub)}
 @media(max-width:980px){aside .card{padding:12px}#agents{display:flex;gap:12px;overflow-x:auto;padding-bottom:4px;scroll-snap-type:x mandatory}.host{min-width:240px;scroll-snap-align:start;flex:none}}
 /* recipes */
 .recipes{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}.rc{border:1px solid var(--line);border-radius:14px;padding:12px 14px;cursor:pointer;background:var(--bg2);transition:.18s}.rc:hover{border-color:var(--dim);transform:translateY(-1px)}.rc.sel{border-color:var(--acc);background:rgba(91,140,255,.09);box-shadow:0 0 0 3px rgba(91,140,255,.12)}.rc b{display:block;margin-bottom:3px}.rc span{font-size:12px;color:var(--mut)}
@@ -123,12 +123,12 @@ if(TOKEN&&!location.search.includes('token='))history.replaceState({},'',locatio
 const go=p=>{history.pushState({},'',p+Q);route()};
 const toast=t=>{const e=$('#toast');e.textContent=t;e.classList.add('show');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('show'),2600)};
 const api=async(p,body)=>{const h={'Content-Type':'application/json'};if(TOKEN)h['Authorization']='Bearer '+TOKEN;const r=await fetch(p,{method:body?'POST':'GET',headers:h,body:body?JSON.stringify(body):undefined});const j=await r.json();if(!r.ok)throw new Error(r.status===401&&body?'このトークンは閲覧専用です。書き込み用トークン（HUB_TOKEN）付きの URL で開き直してください':(j.error||r.status));return j};
-const KIND={claude:['Claude Code','ファイル・コマンド OK'],codex:['Codex CLI','ファイル・コマンド OK'],command:['CLI','ファイル・コマンド OK'],cursor:['Cursor CLI','ファイル・コマンド OK'],kimi:['Kimi CLI','ファイル・コマンド OK'],api:['API / ローカル LLM','テキストのみ'],fake:['ダミー','配線テスト用'],hub:['hub','']};
+const KIND={claude:['Claude Code','ファイル・コマンド OK'],codex:['Codex CLI','ファイル・コマンド OK'],command:['CLI','ファイル・コマンド OK'],cursor:['Cursor CLI','ファイル・コマンド OK'],kimi:['Kimi CLI','ファイル・コマンド OK'],grok:['Grok Build CLI','ファイル・コマンド OK（sandbox）'],api:['API / ローカル LLM','テキストのみ'],fake:['ダミー','配線テスト用'],hub:['hub','']};
 const CAT_JA={algorithm:'アルゴリズム',robotics:'ロボット/ROS',debugging:'デバッグ',design:'設計',docs:'文書/仕様',math:'数理',data:'データ',web:'Web',infra:'インフラ',other:'その他'};
 const RECIPES=[['team','協力分担','分担を決めて並行作業 → 統合 → 全員レビュー → 仕上げ（チーム開発向け）'],['review_panel','三者評価','全員が同じ課題を独立に解く → 相互採点 → 統合（検証・答え合わせ向け）'],['parallel','並列＋採点','同じ課題を全員に投げて回答を並べ、匿名で相互採点'],['single','単独','1人に1つ頼む']];
 const PHASES={team:[['plan','分担','リーダーが担当を割り当て'],['work','作業','各自の担当を並行作業'],['integrate','統合','1つの成果物に'],['review','レビュー','全員で採点・指摘'],['finalize','仕上げ','指摘を反映した最終版']],review_panel:[['plan','配役','AI が担当視点を割り当て'],['solve','解く','全員が独立に回答'],['review','相互レビュー','他人の回答を批評'],['synthesize','統合','最終回答をまとめる']],parallel:[['run','実行','全員が回答']],single:[['run','実行','']]};
 const kindOf=n=>{const a=agents.find(x=>x.name===n);if(a)return a.kind;if(n==='hub')return'hub';for(const k of['claude','codex','kimi','cursor','qwen','grok','fake'])if(n.startsWith(k))return (k==='qwen'||k==='grok')?'api':k;return'command'};
-const initials=n=>({claude:'C',codex:'X',api:'A',kimi:'K',cursor:'U',command:'T',fake:'F',hub:'H'}[kindOf(n)]||'?');
+const initials=n=>({claude:'C',codex:'X',api:'A',kimi:'K',grok:'G',cursor:'U',command:'T',fake:'F',hub:'H'}[kindOf(n)]||'?');
 const av=(n,cls='')=>`<span class="av c-${kindOf(n)} ${cls}" title="${esc(n)}">${initials(n)}</span>`;
 const p2=n=>String(n).padStart(2,'0');const fmtTs=t=>{if(!t)return'';const d=new Date(t);return isNaN(d)?t.slice(11,19):`${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`};const fmtDt=t=>{if(!t)return'';const d=new Date(t);return isNaN(d)?t.replace('T',' ').slice(5,16):`${p2(d.getMonth()+1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`};const pill=s=>`<span class="pill ${s}">${({done:'完了',failed:'失敗',cancelled:'中止',running:'実行中',queued:'待機'}[s]||s)}</span>`;
 const ACTVERB={Read:['📖','を読む'],Edit:['✏','を編集'],Write:['📝','を書く'],Bash:['⚙','を実行'],Grep:['🔍','を検索'],Glob:['🔍','を検索'],Task:['🤝','に委任'],WebFetch:['🌐','を取得'],WebSearch:['🌐','を検索']};
@@ -153,7 +153,7 @@ function md(src){let t=esc(src||'');const blocks=[];t=t.replace(/```([\w+-]*)\n(
  flushT();if(list)out.push(`</${list}>`);return out.join('\n').replace(/[](\d+)[]/g,(m,i)=>blocks[+i])}
 /* ---------------- home ---------------- */
 let selected=[],recipe='team',models={};
-const MODELS={claude:['','opus','fable','sonnet','haiku'],codex:['','gpt-6-astra','gpt-6-astra@ultra','gpt-6-astra@xhigh','gpt-5.6-sol','gpt-5.5'],api:['']};
+const MODELS={claude:['','opus','fable','sonnet','haiku'],codex:['','gpt-6-astra','gpt-6-astra@ultra','gpt-6-astra@xhigh','gpt-5.6-sol','gpt-5.5'],grok:['','grok-4.7','grok-4.7@high','grok-4.7-build-fast','grok-4.6'],api:['']};
 function modelSel(n){const k=kindOf(n);const opts=MODELS[k];if(!opts||opts.length<2)return'';const a=agents.find(x=>x.name===n);const def=(a&&a.meta&&a.meta.model)||'既定';return`<select class="msel" title="この run で使うモデル（既定: ${def}）" onclick="event.stopPropagation()" onchange="models['${jesc(n)}']=this.value||undefined;updateForm()" style="width:auto;padding:2px 6px;border-radius:8px;font-size:11px;background:var(--bg2);border:1px solid var(--line);color:${models[n]?'var(--acc)':'var(--mut)'}">${opts.map(o=>`<option value="${o}" ${(models[n]||'')===o?'selected':''}>${o||def}</option>`).join('')}</select>`}
 async function showHome(){runsKey='';agentsKey='';schedKey='';heroKey='';$('#crumb').textContent='';const [a,r,sc]=await Promise.all([api('/api/agents'),api('/api/runs?limit=100'),api('/api/schedules').catch(()=>({schedules:[]}))]);agents=a.agents;selected=selected.filter(n=>agents.some(x=>x.name===n&&x.online));
  const anyRunning=r.runs.some(x=>x.status==='running');
@@ -195,7 +195,7 @@ const fleetViz={raf:0,cv:null,ctx:null,nodes:[],parts:[],t:0,
  stop(){cancelAnimationFrame(this.raf);this.raf=0},
  sync(ags){const on=(ags||[]).filter(a=>a.online);const hosts=[...new Set(on.map(a=>a.host||'?'))];
   this.nodes=on.map((a,i)=>{const prev=this.nodes.find(n=>n.name===a.name);return{name:a.name,kind:a.kind,busy:a.status==='busy',host:a.host||'?',hi:hosts.indexOf(a.host||'?'),hn:hosts.length,x:prev?prev.x:0,y:prev?prev.y:0,ph:prev?prev.ph:Math.random()*6.28}})},
- col(k){const m={claude:'#f97316',codex:'#14b8a6',api:'#a78bfa',kimi:'#ec4899',command:'#38bdf8',cursor:'#e2e8f0',fake:'#6b7280'};return m[k]||'#8b93a5'},
+ col(k){const m={claude:'#f97316',codex:'#14b8a6',api:'#a78bfa',kimi:'#ec4899',grok:'#facc15',command:'#38bdf8',cursor:'#e2e8f0',fake:'#6b7280'};return m[k]||'#8b93a5'},
  step(){const cv=this.cv,ctx=this.ctx;if(!cv||!ctx)return;const dpr=Math.min(2,window.devicePixelRatio||1);const w=cv.clientWidth,h=cv.clientHeight;if(cv.width!==w*dpr||cv.height!==h*dpr){cv.width=w*dpr;cv.height=h*dpr}ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);this.t+=1;
   const cx=w/2,cy=h/2,busyN=this.nodes.filter(n=>n.busy).length;
   // hub core
@@ -206,7 +206,7 @@ const fleetViz={raf:0,cv:null,ctx:null,nodes:[],parts:[],t:0,
    const pulse=n.busy?2.5+Math.sin(n.ph)*1.5:1;const R=n.busy?7:5;const col=this.col(n.kind);
    const gg=ctx.createRadialGradient(n.x,n.y,0,n.x,n.y,R+pulse+8);gg.addColorStop(0,col+(n.busy?'cc':'66'));gg.addColorStop(1,col+'00');ctx.fillStyle=gg;ctx.beginPath();ctx.arc(n.x,n.y,R+pulse+8,0,6.29);ctx.fill();
    ctx.fillStyle=col;ctx.beginPath();ctx.arc(n.x,n.y,R,0,6.29);ctx.fill();
-   ctx.fillStyle=n.kind==='cursor'?'#111':'#fff';ctx.font='700 9px '+getComputedStyle(document.body).fontFamily;ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(initials(n.name),n.x,n.y)});
+   ctx.fillStyle=(n.kind==='cursor'||n.kind==='grok')?'#111':'#fff';ctx.font='700 9px '+getComputedStyle(document.body).fontFamily;ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(initials(n.name),n.x,n.y)});
   // particles flow to the core
   this.parts=this.parts.filter(p=>p.p<1);this.parts.forEach(p=>{p.p+=.02;const nx=p.x+(cx-p.x)*p.p,ny=p.y+(cy-p.y)*p.p;ctx.globalAlpha=1-p.p;ctx.fillStyle=p.c;ctx.beginPath();ctx.arc(nx,ny,2,0,6.29);ctx.fill();ctx.globalAlpha=1});
   if(this.t%15===0){const lead=$('#fleetlead'),beat=$('#fleetbeat');if(lead)lead.textContent=busyN?`${busyN} 機が稼働中 — 中央のハブに集約`:'全機待機中';if(beat)beat.innerHTML=`<span><b>${this.nodes.length}</b> 機オンライン</span><span><b>${busyN}</b> 稼働</span>`}

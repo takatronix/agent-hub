@@ -28,6 +28,7 @@ class AdapterResult:
         self.usage: dict[str, Any] = {}
         self.proc: Any = None  # subprocess.Popen when the adapter spawned one (for cancellation)
         self.cancelled: bool = False
+        self.error: str = ""  # why the task failed, in words; the runner reports it instead of a bare "exit code N"
 
 
 def _env(extra: dict[str, str] | None) -> dict[str, str]:
@@ -37,12 +38,40 @@ def _env(extra: dict[str, str] | None) -> dict[str, str]:
     return env
 
 
-def _spawn(cmd: list[str], workdir: str | None, env: dict[str, str], stdin_text: str | None = None) -> subprocess.Popen:
+def _spawn(cmd: list[str], workdir: str | None, env: dict[str, str], stdin_text: str | None = None,
+           new_session: bool = False) -> subprocess.Popen:
     return subprocess.Popen(
         cmd, cwd=workdir or None, env=env, text=True, encoding="utf-8", errors="replace",
         stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=1,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=1, start_new_session=new_session,
     )
+
+
+class GroupKill:
+    """Stands in for a Popen as AdapterResult.proc when the CLI re-parents itself.
+
+    Grok Build under a sandbox profile starts through bwrap: the Popen is bwrap, the agent is a
+    grandchild that survives `Popen.kill()` and keeps working (and holds stdout open). The CLI is
+    therefore spawned as its own process group, and kill() signals the whole group: SIGTERM first, so
+    the agent stops the commands it started, then SIGKILL after `grace` seconds.
+    """
+
+    def __init__(self, proc: subprocess.Popen, grace: float = 5.0) -> None:
+        self.proc, self.grace, self.pid = proc, grace, proc.pid
+
+    def _signal(self, sig: int) -> None:
+        try:
+            os.killpg(self.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def kill(self) -> None:
+        import signal
+        import threading
+        self._signal(signal.SIGTERM)
+        timer = threading.Timer(self.grace, self._signal, args=(signal.SIGKILL,))
+        timer.daemon = True
+        timer.start()
 
 
 def _pump_stderr(proc: subprocess.Popen, sink: list[str]) -> None:
@@ -567,6 +596,239 @@ def run_kimi(prompt: str, workdir: str | None, cfg: dict[str, Any], res: Adapter
 
 
 # ---------------------------------------------------------------------------
+# grok --prompt-file F --output-format stream-json  (xAI Grok Build CLI)
+# lines: system(init) / user / thinking(delta|completed) / assistant / tool_call(started|completed) / retry / result
+# ---------------------------------------------------------------------------
+GROK_STRICT_PROFILES = ("strict", "minimal")  # sandbox profiles that cannot read outside the working folder
+# a used-up plan was never seen for real; these are the words the grok binary holds (and HTTP 429 / 402)
+GROK_LIMIT_RE = re.compile(r"usage[- ]exhausted|usage limit|rate.?limit|too many requests|quota exceeded|payment required"
+                           r"|out of (?:usage|credits)|limit reached|\b(?:429|402)\b", re.I)
+GROK_NOT_LIMIT = ("max-turns", "Concurrent subagent", "Image limit")  # the CLI's own counts, not the plan
+
+
+def grok_is_limit(message: Any) -> bool:
+    m = str(message or "")
+    return bool(GROK_LIMIT_RE.search(m)) and not any(w in m for w in GROK_NOT_LIMIT)
+
+
+def grok_model_args(cfg: dict[str, Any]) -> list[str]:
+    """`-m` / `--reasoning-effort` flags. cfg.model may carry an effort suffix like codex: "grok-4.7@high"."""
+    model = str(cfg.get("model") or "").strip()
+    effort = str(cfg.get("reasoning_effort") or "").strip()
+    if "@" in model:
+        model, _, suffix = model.partition("@")
+        effort = suffix.strip() or effort
+    args: list[str] = []
+    if model:
+        args += ["-m", model]
+    if effort:
+        args += ["--reasoning-effort", effort]
+    return args
+
+
+def grok_permission_args(cfg: dict[str, Any]) -> list[str]:
+    """Approval + sandbox flags.
+
+    A headless run cannot ask, so without an approval flag every tool call is refused. Default:
+    `--always-approve` inside `--sandbox strict` (reads and writes only the working folder, no child
+    network). cfg.permission_mode replaces --always-approve; cfg.sandbox picks another profile
+    ("workspace", "read-only", a custom one) and "" / "off" / false drops the flag.
+    """
+    args: list[str] = []
+    if cfg.get("permission_mode"):
+        args += ["--permission-mode", str(cfg["permission_mode"])]
+    elif cfg.get("always_approve", True):
+        args += ["--always-approve"]
+    sandbox = cfg.get("sandbox", "strict")
+    if sandbox and sandbox != "off":
+        args += ["--sandbox", str(sandbox)]
+    return args
+
+
+def git_remotes(folder: str) -> list[str]:
+    """URLs of the git remotes of the repository that holds `folder` ([] when it is not a repository)."""
+    try:
+        out = subprocess.run(["git", "-C", folder, "remote", "-v"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if out.returncode != 0:
+        return []
+    urls: list[str] = []
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] not in urls:
+            urls.append(parts[1])
+    return urls
+
+
+def grok_remote_refusal(folder: str, cfg: dict[str, Any]) -> str:
+    """Why this folder must not go to Grok Build ("" = fine).
+
+    Grok Build sends what it reads to xAI under a personal account, so a repository with a remote is
+    refused unless every remote URL matches one of cfg.allow_remotes (regexes, re.search; "*" = any).
+    A folder that is not a git repository, or a repository without remotes, is allowed, except the
+    home folder and anything above it.
+    """
+    allow = cfg.get("allow_remotes") or []
+    if isinstance(allow, str):
+        allow = [allow]
+    if "*" in allow:
+        return ""
+    real, home = os.path.realpath(folder), os.path.realpath(os.path.expanduser("~"))
+    if home == real or home.startswith(real.rstrip(os.sep) + os.sep):
+        # the home folder (or above it) holds every repository and the keys: no sandbox profile narrows that
+        return f"grok: {folder} はホーム（またはその上）なので Grok Build の作業フォルダにしません（プロジェクトのフォルダを workdir に指定してください）"
+    for url in git_remotes(folder):
+        ok = False
+        for pat in allow:
+            try:
+                ok = bool(re.search(pat, url))
+            except re.error:
+                ok = pat in url
+            if ok:
+                break
+        if not ok:
+            return (f"grok: {folder} は remote {url} を持つリポジトリで、allow_remotes に無いので Grok Build に送りません"
+                    "（runner.json のこのエージェントの allow_remotes に正規表現を足すと通ります）")
+    return ""
+
+
+def run_grok(prompt: str, workdir: str | None, cfg: dict[str, Any], res: AdapterResult) -> Iterator[dict[str, Any]]:
+    refusal = grok_remote_refusal(workdir or os.getcwd(), cfg)
+    if refusal:
+        yield {"role": "stderr", "content": refusal, "data": {"refused": "allow_remotes"}}
+        res.exit_code = 2
+        res.error = refusal
+        return
+    # the prompt goes through a file (no argv length limit, a leading "-" is not a flag) with --verbatim:
+    # without it a prompt that starts with "/" is run as a slash command ("Unknown command: /tmp")
+    fd, prompt_path = tempfile.mkstemp(prefix="hub-grok-", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(prompt)
+    try:
+        cmd = [os.path.expanduser(cfg.get("bin", "grok")), "--prompt-file", prompt_path, "--verbatim", "--output-format", "stream-json"]
+        cmd += grok_model_args(cfg)
+        cmd += grok_permission_args(cfg)
+        if workdir:
+            cmd += ["--cwd", workdir]
+        if cfg.get("resume"):
+            cmd += ["--resume", cfg["resume"]]
+        if not cfg.get("memory", False):  # cross-session memory would carry one project's text into another
+            cmd += ["--no-memory"]
+        if cfg.get("max_turns"):
+            cmd += ["--max-turns", str(cfg["max_turns"])]
+        cmd += list(cfg.get("args") or [])
+        env = _env(cfg.get("env"))
+        if cfg.get("sandbox", "strict") in GROK_STRICT_PROFILES and "GIT_CONFIG_GLOBAL" not in (cfg.get("env") or {}):
+            env["GIT_CONFIG_GLOBAL"] = os.devnull  # ~/.gitconfig is unreadable there and git would die on it
+        proc = _spawn(cmd, workdir, env, new_session=True)
+        res.proc = GroupKill(proc, float(cfg.get("kill_grace", 5)))
+        yield {"role": "system", "content": f"$ {shlex.join(cmd)}", "data": {"cwd": workdir}}
+        yield from _grok_events(proc, res)
+    finally:
+        try:
+            os.unlink(prompt_path)
+        except OSError:
+            pass
+
+
+def _grok_tool(call: Any) -> tuple[str, Any, Any]:
+    """(name, args, result) of a stream-json tool_call: {"function": {name, arguments, result}} or {"<x>ToolCall": {args, result}}."""
+    if not isinstance(call, dict):
+        return "tool", None, None
+    key = next((k for k, v in call.items() if isinstance(v, dict)), None)
+    if key is None:
+        return "tool", None, None
+    body = call[key]
+    if key == "function":
+        args = body.get("arguments")
+        return str(body.get("name") or "tool"), loads_safe(args) if isinstance(args, str) else args, body.get("result")
+    name = "Bash" if key == "shellToolCall" else (key[:-8] if key.endswith("ToolCall") else key)
+    return name, body.get("args"), body.get("result")
+
+
+def _grok_events(proc: subprocess.Popen, res: AdapterResult) -> Iterator[dict[str, Any]]:
+    assert proc.stdout
+    errs: list[str] = []
+    _pump_stderr(proc, errs)
+    last_text = ""
+    thinking: list[str] = []
+    failed = ""
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            yield {"role": "stderr", "content": line, "data": {}}
+            continue
+        if not isinstance(ev, dict):
+            continue
+        t = ev.get("type")
+        res.session_id = ev.get("session_id") or res.session_id
+        if t == "system":
+            if ev.get("subtype") == "init":
+                yield {"role": "system", "content": f"session {ev.get('session_id','')} model={ev.get('model','')}",
+                       "data": {k: ev.get(k) for k in ("model", "cwd", "permissionMode", "apiKeySource") if k in ev}}
+        elif t == "thinking":
+            if ev.get("subtype") == "delta" and ev.get("text"):
+                thinking.append(ev["text"])
+            elif ev.get("subtype") == "completed" and thinking:
+                yield {"role": "thinking", "content": "".join(thinking), "data": {}}
+                thinking = []
+        elif t == "assistant":
+            for block in (ev.get("message") or {}).get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
+                    last_text = block["text"]
+                    yield {"role": "assistant", "content": block["text"], "data": {}}
+        elif t == "tool_call":
+            name, args, result = _grok_tool(ev.get("tool_call"))
+            if ev.get("subtype") == "started":
+                yield {"role": "tool_use", "content": _tool_summary(name, args), "data": {"name": name, "input": args, "id": ev.get("call_id")}}
+            elif ev.get("subtype") == "completed":
+                ok = isinstance(result, dict) and "success" in result
+                body = result.get("success") if ok else result
+                text = body.get("stdout") if isinstance(body, dict) and isinstance(body.get("stdout"), str) else None
+                if text is None:
+                    text = json.dumps(body, ensure_ascii=False) if body is not None else ""
+                yield {"role": "tool_result", "content": text[-8000:],
+                       "data": {"name": name, "tool_use_id": ev.get("call_id"), "is_error": result is not None and not ok}}
+        elif t == "retry":  # the CLI is waiting to retry a request (rate limit, server error)
+            yield {"role": "system", "content": "retry: " + json.dumps({k: v for k, v in ev.items() if k not in ("type", "session_id")}, ensure_ascii=False)[:1000],
+                   "data": {"retry": True, "limit": grok_is_limit(line)}}
+        elif t == "result":
+            text = ev.get("result") or ""
+            usage = ev.get("usage") or {}
+            res.usage = {**{k: ev.get(k) for k in ("duration_ms", "num_turns", "request_id") if k in ev},
+                         "usage": usage, "billing": "subscription"}
+            data = {**res.usage, "is_error": bool(ev.get("is_error")), "subtype": ev.get("subtype")}
+            if ev.get("is_error"):
+                failed = text or str(ev.get("subtype") or "error")
+                if grok_is_limit(failed):
+                    res.usage["limit"] = data["limit"] = True
+                yield {"role": "stderr", "content": f"grok: {failed}"[:4000], "data": data}
+            else:
+                # `result` glues every assistant message of the turn together; the answer is the last one
+                res.final = last_text or text
+                yield {"role": "result", "content": "", "data": data}
+    res.exit_code = proc.wait()
+    proc.stdout.close()
+    if failed:
+        res.final = ""
+        res.error = ("grok: 上限のようです — " if res.usage.get("limit") else "grok: ") + failed[:500]
+        if res.exit_code == 0:
+            res.exit_code = 1
+    elif not res.final:
+        res.final = last_text
+    if errs:
+        tail = "\n".join(errs[-60:])
+        if not res.final and grok_is_limit(tail):
+            res.usage = {**res.usage, "limit": True}
+        yield {"role": "stderr", "content": tail, "data": {}}
+
+
+# ---------------------------------------------------------------------------
 # webhook: hand the task to a remote bot that only acknowledges the POST and works asynchronously.
 # The bot returns its answer with the MCP tool `submit_result` (POST /mcp), which settles the task on the hub;
 # the runner's watcher then sees the task is no longer running and sets res.cancelled, which ends the wait here.
@@ -623,7 +885,7 @@ def loads_safe(text: str) -> Any:
         return text
 
 
-ADAPTERS = {"claude": run_claude, "cursor": run_cursor, "codex": run_codex, "kimi": run_kimi, "command": run_command, "api": run_api, "webhook": run_webhook, "fake": run_fake}
+ADAPTERS = {"claude": run_claude, "cursor": run_cursor, "codex": run_codex, "kimi": run_kimi, "grok": run_grok, "command": run_command, "api": run_api, "webhook": run_webhook, "fake": run_fake}
 
 
 def _tool_summary(name: Any, inp: Any) -> str:

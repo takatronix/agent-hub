@@ -167,7 +167,7 @@ TOOLS: list[tuple[str, str, dict[str, Any], Callable[[dict[str, Any]], Any]]] = 
     ("dispatch", "Send one prompt to one agent and (by default) wait for its final answer.",
      {"type": "object", "required": ["agent", "prompt"], "properties": {
          "agent": {"type": "string"}, "prompt": {"type": "string"}, "workdir": {"type": "string", "description": "absolute path on the runner machine"},
-         "model": {"type": "string", "description": "model override for this job. claude: opus / fable / sonnet; codex: gpt-6-astra, gpt-6-astra@ultra (model@reasoning_effort), gpt-5.6-sol"},
+         "model": {"type": "string", "description": "model override for this job. claude: opus / fable / sonnet; codex: gpt-6-astra, gpt-6-astra@ultra (model@reasoning_effort), gpt-5.6-sol; grok (Grok Build): grok-4.7, grok-4.7@high"},
          "project": {"type": "string"}, "title": {"type": "string"}, "wait": {"type": "boolean"}, "timeout": {"type": "number"}}}, t_dispatch),
     ("review_panel", "Cross-vendor review: each solver answers independently, reviewers critique each other, synthesizer merges. Returns the synthesized result.",
      {"type": "object", "required": ["prompt", "solvers"], "properties": {

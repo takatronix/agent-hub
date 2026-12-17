@@ -68,7 +68,7 @@ git clone <this repo> ~/agent-hub && cd ~/agent-hub
 deploy/install-runner.sh http://<hub-tailscale-ip>:8765 <HUB_TOKEN>
 ```
 
-Hub / Runner の導入・常駐化・複数アカウントは [docs/setup.md](docs/setup.md)、`runner.json` のエージェント定義（種別 `claude` / `codex` / `api` / `command` / `kimi` / `cursor` / `webhook` / `fake`）は [docs/agents.md](docs/agents.md)。
+Hub / Runner の導入・常駐化・複数アカウントは [docs/setup.md](docs/setup.md)、`runner.json` のエージェント定義（種別 `claude` / `codex` / `api` / `command` / `kimi` / `cursor` / `grok` / `webhook` / `fake`）は [docs/agents.md](docs/agents.md)。
 
 ## Claude Code から使う（MCP）
 
@@ -132,7 +132,7 @@ GET  /api/stream?run_id=                           ← SSE (run / task / message
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | 責務分担・データモデル・Task のライフサイクル・用語集 |
 | [docs/setup.md](docs/setup.md) | Hub / Runner の導入、`.env` 全キー、systemd / macOS 常駐、複数アカウント、運用、トラブルシュート |
-| [docs/agents.md](docs/agents.md) | `runner.json` 全キーとアダプタ種別（claude / codex / api / command / kimi / cursor / fake）、`fake` での配線確認 |
+| [docs/agents.md](docs/agents.md) | `runner.json` 全キーとアダプタ種別（claude / codex / api / command / kimi / cursor / grok / webhook / fake）、`fake` での配線確認 |
 | [docs/recipes.md](docs/recipes.md) | single / parallel / review_panel / team のフェーズ遷移・spec・失敗条件、auto_angles、リーグ（採点・leaderboard・recommend） |
 | [docs/api.md](docs/api.md) | HTTP 全ルートの表と実レスポンス例、認証、SSE イベント |
 | [docs/mcp-and-cli.md](docs/mcp-and-cli.md) | MCP 全 12 ツールの引数／返り値、`hubctl` 全サブコマンド |
