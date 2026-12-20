@@ -45,7 +45,8 @@ agent_hub/
   adapters.py   CLI/API ごとの変換器: claude / cursor / codex / kimi / grok / command / api / fake
   client.py     HubClient: urllib の薄い HTTP クライアント（Runner / hubctl / MCP 共通）
   mcp_server.py stdio MCP サーバ（JSON-RPC を手書き。12 ツール）
-  cli.py        hubctl（8 サブコマンド）
+  cli.py        hubctl（11 サブコマンド）
+  oauth.py      /mcp の OAuth（Claude のカスタムコネクタ用。HUB_MCP_OAUTH_URL が無ければ作られない）
   ui.py         INDEX_HTML 1 本（vanilla JS の SPA。CSS/JS 込みで Python 文字列）
   util.py       now_iso / new_id / dumps / loads / load_dotenv / truncate
 bin/            hub, hub-runner, hub-mcp, hubctl（リポジトリ直下に cd し PYTHONPATH を通して python3 -m を exec するだけ）

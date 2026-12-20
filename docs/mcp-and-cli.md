@@ -318,6 +318,61 @@ curl -s https://<node>.<tailnet>.ts.net/mcp -H "Authorization: Bearer $HUB_MCP_T
   -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | head -c 300
 ```
 
+### Claude のカスタムコネクタ（OAuth）
+
+Claude のアプリ（claude.ai / デスクトップ / Claude Duet など）の「接続 → カスタムコネクタを追加」は **URL と名前だけ**で、`Authorization` ヘッダーを入れる欄が無い。こういうクライアントのために、`/mcp` に OAuth を足せる。**既定はオフ**で、オフの間は上の Bearer だけの動きと何も変わらない。オンにしても Bearer の鍵（`HUB_TOKEN` / `HUB_MCP_TOKEN`）はそのまま通る。
+
+| | |
+|---|---|
+| オンにする | Hub の `.env` に `HUB_MCP_OAUTH_URL=https://<node>.<tailnet>.ts.net/mcp`（**外から見た** `/mcp` の URL。443、末尾は `/mcp`）を書いて Hub を再起動。起動ログに `oauth: /mcp の OAuth はオン` と出る。`HUB_TOKEN` が無い Hub ではオンにならない |
+| サインインできる人 | **Hub の書き込みトークンを持つ人（オーナー）だけ**。同意のページに、`hubctl oauth-code` が出す合言葉（5 分・1 回きり・5 回まちがえると捨てる）を打つ。パスワードは作らない |
+| OAuth の客ができる事 | `HUB_MCP_TOKEN` の客と同じ: `POST /mcp` の 12 ツールだけ。`/api/…` も画面も開かない。トークンは `Authorization` ヘッダーでだけ受ける |
+| 客の登録 | 動的なクライアント登録（RFC 7591、公開クライアント）。登録できる戻り先は Claude の公式の `https://claude.ai/api/mcp/auth_callback` **だけ**（完全一致）。登録しただけでは何もできない（合言葉が無ければトークンは出ない）。1 時間に 10 件・全部で 50 件まで |
+| 認可コード | 1 回きり・2 分・PKCE（S256）必須。使い済みのコードがもう一度来たら、そのつながりを切る |
+| トークン | アクセス 1 時間 ＋ 更新トークン 30 日（使うたびに新しい物に替わる。替えた後の古い物が来たら、そのつながりを切る）。DB に置くのは SHA-256 のハッシュだけ |
+| 記録 | 合言葉・コード・トークン・PKCE の値・state は、ログにも画面にも出さない。Hub のログには「客を登録した／オーナーが許可した／つながった／切った／断った戻り先」だけが出る |
+
+道（オンの時だけ開く。どれも鍵なしで届く）:
+
+| 道 | 役目 |
+|---|---|
+| `GET /.well-known/oauth-protected-resource/mcp`（と `/mcp` なし） | 保護された資源のメタデータ（RFC 9728）。鍵なしの `POST /mcp` の 401 が `WWW-Authenticate: Bearer resource_metadata="…"` でここを指す |
+| `GET /.well-known/oauth-authorization-server` | 認可サーバーのメタデータ（RFC 8414） |
+| `POST /mcp/oauth/register` | 客の登録 |
+| `GET` / `POST /mcp/oauth/authorize` | 同意のページ（合言葉を打つ） |
+| `POST /mcp/oauth/token` | コード → トークン、更新 |
+
+#### 外への出し方（Tailscale Funnel）
+
+Claude は **Anthropic のサーバーから**つなぎに来る（アプリを動かしている端末からではない）ので、発見用の道もインターネットから届く必要がある。Funnel のパスは「そのパスと、その下」に効くので、`/mcp/oauth/…` は今の `/mcp` の行でもう届く。足すのは発見用の 2 行だけ:
+
+```bash
+tailscale funnel --bg --https=443 --set-path /.well-known/oauth-protected-resource   http://127.0.0.1:8765/.well-known/oauth-protected-resource
+tailscale funnel --bg --https=443 --set-path /.well-known/oauth-authorization-server http://127.0.0.1:8765/.well-known/oauth-authorization-server
+tailscale funnel status
+```
+
+外すときは `tailscale funnel --https=443 --set-path /.well-known/oauth-protected-resource off`（もう 1 行も同じ）。OAuth がオフの Hub は、これらの道に今まで通り 401 を返す。
+
+#### Claude の画面に入れる物
+
+| 欄 | 入れる値 |
+|---|---|
+| 名前 | `agent-hub` |
+| URL | `https://<node>.<tailnet>.ts.net/mcp`（`HUB_MCP_OAUTH_URL` と同じ） |
+
+追加して「接続」を押すとブラウザに Hub の同意のページが開く。Hub のマシンで `bin/hubctl oauth-code` を実行し、出た合言葉を打って「許可する」。**自分で Claude から始めた接続でない同意のページには、合言葉を打たない**（合言葉を打つ事が「この相手に 12 ツールを渡す」の意味になる）。
+
+#### 見る・切る
+
+```bash
+bin/hubctl oauth-code                 # 合言葉を出す（5 分・1 回きり。前の物は無効になる）
+bin/hubctl oauth-list                 # つないだ客: id / 状態 / 名前 / つないだ時刻 / 最後に使った時刻 / 期限
+bin/hubctl oauth-revoke <id>          # 1 つ切る（すぐ効く）。all で全部
+```
+
+OAuth ごと止めるには `.env` の `HUB_MCP_OAUTH_URL` を消して Hub を再起動する（つながりの記録は DB に残るが、オフの間は通らない）。
+
 ## hubctl
 
 インストール済みなら `hubctl`、checkout から直接なら `bin/hubctl` を使う。
@@ -332,7 +387,7 @@ global option は subcommand より前に置く。
 bin/hubctl --hub http://<hub>:8765 --token "$HUB_TOKEN" agents
 ```
 
-### 全 8 サブコマンド
+### 全 11 サブコマンド
 
 | Subcommand | 引数・option | 動作と出力 |
 |---|---|---|
@@ -344,6 +399,9 @@ bin/hubctl --hub http://<hub>:8765 --token "$HUB_TOKEN" agents
 | `parallel` | `PROMPT`, `--agents CSV` 必須、`--workdir`, `--project default`, `--no-wait` | parallel run を作成 |
 | `cancel` | `RUN_ID` | run を cancel し、返された `{run}` を JSON 表示 |
 | `transcript` | `TASK_ID` | 全 message を `--- [role] ts` と本文で表示 |
+| `oauth-code` | なし | `/mcp` の OAuth の同意ページに打つ合言葉を出す（[OAuth](#claude-のカスタムコネクタoauth)。OAuth がオフの Hub では 409） |
+| `oauth-list` | なし | OAuth でつないだ客の一覧（トークンは出ない） |
+| `oauth-revoke` | `GRANT_ID` または `all` | つながりを切る |
 
 `team`、recommend、leaderboard、schedule、project、artifact を直接操作する hubctl subcommand は無い。これらは MCP、Web UI、または [HTTP API](api.md) を使う。
 

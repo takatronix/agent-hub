@@ -132,6 +132,18 @@ artifact の fields は `kind="file"`, `name="artifact"`, `content=""`, `summary
 
 `recipe` は 4 種類、`interval_sec` は正の整数。`spec` は object、`notify` は `always` / `on_failure` / `on_report` のいずれか。`run_now` は schedule の `last_run_id` も更新する。スケジューラは 30 秒ごとに `next_at` を過ぎた schedule を起動し（遅延分は coalesce）、前回の run がまだ `running` ならスキップする。
 
+### OAuth（`/mcp` 用。`HUB_MCP_OAUTH_URL` がある時だけ）
+
+オーナー側（`hubctl oauth-*` が叩く）。OAuth がオフの Hub では 409。
+
+| Method | Path | 入力 | 返り値 |
+|---|---|---|---|
+| `POST` | `/api/oauth/passcode` | なし（書き込みトークン） | `201 {passcode, expires_in}`。同意ページに打つ 1 回きりの合言葉。前の物は無効になる |
+| `GET` | `/api/oauth/grants` | なし | `{grants:[{id,client,status,created_at,last_used_at,expires_at,revoked_at}], resource}`。トークンは含まない |
+| `POST` | `/api/oauth/grants/{id}/revoke` | `id` は grant の id か `all` | `{revoked: 件数}` |
+
+クライアント側の道（`/.well-known/oauth-…`、`/mcp/oauth/register|authorize|token`。鍵なし）は [mcp-and-cli](mcp-and-cli.md#claude-のカスタムコネクタoauth)。
+
 ### Event stream
 
 | Method | Path | 入力 | 応答 |
