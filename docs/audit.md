@@ -92,7 +92,7 @@ Mac Studio ではハブとエージェント（Claude Code など）が同じユ
 
 もう一段の守り（上から順に効く。**マシンの設定が要るので入れていない**）:
 
-1. **末尾を別のマシンへ写す（witness）**。別のマシン（farm3 など）から定期的に `hubctl audit head --save heads.jsonl` を走らせ、
+1. **末尾を別のマシンへ写す（witness）**。別のマシンから定期的に `hubctl audit head --save heads.jsonl` を走らせ、
    ときどき `hubctl audit verify --witness heads.jsonl` で突き合わせる。作り直し・切り落としは、写した末尾と合わなくなるので分かる。口（`GET /api/audit/head`、`POST /api/audit/verify`）は入っている。足りないのはタイマーだけ
 2. **ハブを別のユーザーで動かす**（エージェントのユーザーから `~/.agent-hub` を読めても書けないように）
 3. OS の追記専用の印は、SQLite のファイルには使えない（SQLite は途中を書き換える）。使うなら、行を JSONL にも写してそのファイルに付ける（macOS `chflags sappnd`、Linux `chattr +a`。どちらも管理者の権限が要る）
