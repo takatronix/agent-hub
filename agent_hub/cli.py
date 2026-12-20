@@ -24,6 +24,9 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("parallel"); p.add_argument("prompt"); p.add_argument("--agents", required=True); p.add_argument("--workdir"); p.add_argument("--project", default="default"); p.add_argument("--no-wait", action="store_true")
     p = sub.add_parser("cancel"); p.add_argument("run_id")
     p = sub.add_parser("transcript"); p.add_argument("task_id")
+    sub.add_parser("oauth-code", help="/mcp の OAuth の同意ページに打つ合言葉を出す（5 分・1 回きり）")
+    sub.add_parser("oauth-list", help="OAuth でつないだ客の一覧")
+    p = sub.add_parser("oauth-revoke", help="OAuth のつながりを切る"); p.add_argument("grant_id", help="oauth-list の id、または all")
     a = ap.parse_args(argv)
     c = HubClient(a.hub, a.token)
 
@@ -68,6 +71,20 @@ def main(argv: list[str] | None = None) -> None:
                                   "spec": {"prompt": a.prompt, "agents": a.agents.split(","), "workdir": a.workdir}})["run"])
     elif a.cmd == "cancel":
         show(c.post(f"/api/runs/{a.run_id}/cancel", {}))
+    elif a.cmd == "oauth-code":
+        r = c.post("/api/oauth/passcode", {})
+        print(f"合言葉: {r['passcode']}")
+        print(f"（{r['expires_in'] // 60} 分・1 回きり。Claude から開いた同意のページに打つ。人に見せない）", file=sys.stderr)
+    elif a.cmd == "oauth-list":
+        grants = c.get("/api/oauth/grants")["grants"]
+        if not grants:
+            print("（つながりは無い）", file=sys.stderr)
+        for g in grants:
+            print(f"{g['id']}  {g['status']:<8} {g['client'][:24] or '(名前なし)':<24}  つないだ {g['created_at']}  "
+                  f"最後に使った {g['last_used_at'] or '-'}  期限 {g['expires_at']}")
+    elif a.cmd == "oauth-revoke":
+        n = c.post(f"/api/oauth/grants/{a.grant_id}/revoke", {})["revoked"]
+        print(f"{n} 件のつながりを切った" if n else "切る物が無かった（id を oauth-list で確かめる）")
     elif a.cmd == "transcript":
         for m in c.get(f"/api/tasks/{a.task_id}")["task"]["messages"]:
             print(f"--- [{m['role']}] {m['ts']}\n{m['content']}")
