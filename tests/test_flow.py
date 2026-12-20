@@ -294,6 +294,46 @@ class EveryRouteTest(HubCase):
         self.assertEqual((rows["unknown"]["detail"]["requests"], rows["unknown"]["cred"]), (1, "read-token"))
 
 
+    def test_live_stream_is_counted_while_it_flows(self):
+        import socket
+        sock = socket.create_connection(("127.0.0.1", self.srv.server_address[1]))
+        sock.sendall(b"GET /api/stream HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer r-key\r\nX-Hub-Client: watcher\r\n\r\n")
+        sock.settimeout(5)
+        buf = b""
+        while b": connected" not in buf:
+            buf += sock.recv(4096)
+        self.ui.post("/api/messages", {"items": [{"run_id": "run_000000000000", "actor": "x", "role": "assistant", "content": "L" * 3000}]})
+        while b"LLLL" not in buf:
+            buf += sock.recv(65536)
+        self.led.flush_reads()                          # the stream is still open
+        row = next(r for r in self.rows("read.summary") if r["cred"] == "read-token")
+        self.assertEqual((row["src"], row["detail"]["requests"]), ("watcher", 1))
+        self.assertGreater(row["res_bytes"], 3000)
+        self.assertIn("/api/stream", row["detail"]["routes"])
+        sock.close()
+
+    def test_two_finishes_at_once_make_one_row(self):
+        run = self.hub.orch.start("single", "default", "t", {"prompt": "p", "agent": "x"}, "web")
+        done = self.store.get_run(run["id"])
+        done["status"] = "done"
+        ts = [threading.Thread(target=self.led.on_event, args=({"event": "run", "run": dict(done)},)) for _ in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(len([r for r in self.rows("run.finish") if r["run_id"] == run["id"]]), 1)
+
+    def test_burst_counts_an_mcp_dispatch_once(self):
+        self.start_workers(["fake-a"])
+        for _ in range(4):
+            self.mcp("dispatch", {"agent": "fake-a", "prompt": "p", "wait": False})
+        self.led.set_settings({"flag_burst_count": 5})
+        e = flow.entries(self.led, "1h", flagged=True)
+        self.assertEqual(e["total"], 0)                 # 4 calls (not 8 because each also starts a run)
+        self.mcp("dispatch", {"agent": "fake-a", "prompt": "p", "wait": False})
+        self.assertGreaterEqual(flow.entries(self.led, "1h", flagged=True)["total"], 5)
+
+
 class CallerTest(HubCase):
     def test_call_from_inside_a_task_is_an_agent_call_with_depth(self):
         self.ui.post("/api/agents/heartbeat", {"name": "worker-1", "kind": "fake", "host": "box"})
@@ -528,6 +568,23 @@ class BackfillTest(unittest.TestCase):
             self.assertEqual(flow.main(["--data-dir", tmp, "verify"]), 0)
             self.assertEqual(flow.main(["--data-dir", tmp, "head"]), 0)
             led.close()
+
+    def test_task_made_before_the_ledger_and_finished_after(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "hub.sqlite3")
+            run = store.create_run("default", "t", "single", {"prompt": "early"}, "hubctl")
+            task = store.create_task("default", "t", "early", "old-a", run_id=run["id"], step="run")
+            store.claim_next(["old-a"], "old-a@box")
+            hub = Hub(store, token=None, read_token=None, reaper=False, scheduler=False)      # the ledger starts here
+            hub.orch.on_task_finished(store.finish_task(task["id"], "done", "late answer"))
+            out = flow.backfill(hub.ledger.path, store.db_path)
+            self.assertEqual(out["rows"], 2)            # run.start + task.create; the two finishes are live
+            e = flow.entries(hub.ledger, "30d", limit=500)["entries"]
+            self.assertEqual(sorted((r["kind"], r["origin"]) for r in e if r["kind"] != "agent.seen"),
+                             [("run.finish", "live"), ("run.start", "backfill"), ("task.create", "backfill"), ("task.finish", "live")])
+            s = flow.summary(hub.ledger, "30d")
+            self.assertEqual((s["totals"]["calls"], s["totals"]["res_bytes"]), (1, len("late answer")))
+            hub.ledger.close()
 
 
 if __name__ == "__main__":

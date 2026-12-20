@@ -177,11 +177,105 @@ class ChainTest(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):     # what is left is still append-only
             raw(self.path).execute("DELETE FROM flow_ledger WHERE seq=5")
 
+    def test_prune_never_drops_a_newer_row_behind_an_old_one(self):
+        self.led.close()
+        self.path.unlink()
+        self.led = Ledger(self.path)
+        old = "2020-01-01T00:00:00.000Z"
+        for ts in (old, old, None, old, None):          # an old timestamp after a new one (clock went back)
+            self.led.append("task.create", src="caller", src_kind="client", dst="agent-0", ts=ts)
+        self.assertEqual(self.led.prune(30), 2)         # only the unbroken old run at the start
+        res = self.led.verify()
+        self.assertEqual((res["ok"], res["anchor_seq"], res["first_seq"]), (True, 2, 3))
+        self.assertEqual(self.led.prune(30), 0)
+
     def test_append_never_raises(self):
         self.led._conn.close()
         self.assertIsNone(self.led.append("task.create", src="x", src_kind="client", dst="y"))
         self.assertEqual(self.led.errors, 1)
         self.led = Ledger(self.path)
+
+
+class WriterTest(unittest.TestCase):
+    """The hub's mode: rows go through one writer thread."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "audit.sqlite3"
+        self.led = Ledger(self.path, background=True)
+
+    def tearDown(self):
+        self.led.close()
+        self.tmp.cleanup()
+
+    def test_rows_keep_their_order_and_bodies_are_measured(self):
+        for i in range(300):
+            self.led.append("task.create", src="c", src_kind="client", dst="a", req="body %d" % i, detail={"i": i})
+        self.assertTrue(self.led.flush())
+        rows = raw(self.path).execute("SELECT seq,detail,req_bytes,req_sha256 FROM flow_ledger ORDER BY seq").fetchall()
+        self.assertEqual([r["detail"] for r in rows], ['{"i":%d}' % i for i in range(300)])
+        self.assertEqual((rows[7]["req_bytes"], rows[7]["req_sha256"]), audit.measure("body 7"))
+        self.assertEqual(self.led._pending_bytes, 0)
+        self.assertTrue(self.led.verify()["ok"])
+
+    def test_one_bad_row_does_not_take_the_batch_with_it(self):
+        self.led._lock.acquire()            # hold the writer so the rows pile up into one batch
+        try:
+            for i in range(5):
+                self.led.append("task.create", src="c", src_kind="client", dst="a", detail={"i": i})
+            self.led._q.put({**{f: None for f in audit.FIELDS}, "ts": "t", "kind": None})      # violates NOT NULL
+            for i in range(5, 10):
+                self.led.append("task.create", src="c", src_kind="client", dst="a", detail={"i": i})
+        finally:
+            self.led._lock.release()
+        self.assertTrue(self.led.flush())
+        res = self.led.verify()
+        self.assertEqual((res["ok"], res["rows"], self.led.errors), (True, 10, 1))
+
+    def test_huge_numbers_are_clamped_not_fatal(self):
+        self.led.append("task.finish", src="c", src_kind="client", dst="a", req_tokens=10**30, res_tokens=-5, duration_ms=10**40)
+        self.led.flush()
+        row = raw(self.path).execute("SELECT req_tokens,res_tokens,duration_ms FROM flow_ledger").fetchone()
+        self.assertEqual(tuple(row), (2**62, 0, 2**62))
+        self.assertEqual(self.led.errors, 0)
+
+    def test_flush_returns_under_steady_traffic(self):
+        import threading
+        stop = threading.Event()
+
+        def pump():
+            while not stop.is_set():
+                self.led.append("task.create", src="c", src_kind="client", dst="a")
+
+        t = threading.Thread(target=pump, daemon=True)
+        t.start()
+        try:
+            t0 = time.time()
+            self.assertTrue(self.led.flush(timeout=10))
+            self.assertLess(time.time() - t0, 5)
+        finally:
+            stop.set()
+            t.join()
+
+    def test_settings_change_and_its_row_are_written_together(self):
+        self.led._lock.acquire()
+        try:
+            self.led.append("task.create", src="c", src_kind="client", dst="a")
+        finally:
+            self.led._lock.release()
+        self.led.set_settings({"flag_burst_count": 9})
+        kinds = [r["kind"] for r in raw(self.path).execute("SELECT kind FROM flow_ledger ORDER BY seq").fetchall()]
+        self.assertEqual(kinds, ["task.create", "settings.change"])     # no flush needed: it is already there
+
+    def test_shutdown_writes_out_what_was_only_counted(self):
+        ctx = audit.Ctx(cred="bad-key", remote="192.0.2.1", method="GET", path="/api/runs")
+        for _ in range(5):
+            self.led.refused(ctx, 401)
+        self.led.note_read(audit.Ctx(cred="write-token", client="web-ui", path="/api/runs"), 1000)
+        self.led.shutdown()
+        rows = raw(self.path).execute("SELECT kind,detail,res_bytes FROM flow_ledger ORDER BY seq").fetchall()
+        self.assertEqual(sorted((r["kind"], r["res_bytes"]) for r in rows), [("auth.denied", None), ("auth.denied", None), ("read.summary", 1000)])
+        self.assertIn('"count":4', "".join(r["detail"] for r in rows))
 
 
 class SettingsTest(unittest.TestCase):

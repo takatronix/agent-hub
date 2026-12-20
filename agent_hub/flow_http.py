@@ -15,6 +15,20 @@ from .client import HubClient
 from .server import ApiError, Handler
 
 
+class _CountingWriter:
+    """Wraps a response stream: every write is added to the caller's read counter."""
+
+    def __init__(self, raw: Any, ledger: audit.Ledger, ctx: audit.Ctx):
+        self._raw, self._ledger, self._ctx = raw, ledger, ctx
+
+    def write(self, data: bytes) -> Any:
+        self._ledger.note_read(self._ctx, len(data), requests=0)
+        return self._raw.write(data)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+
 class FlowHandler(Handler):
     _ctx: audit.Ctx | None = None
     _status = 0
@@ -31,7 +45,8 @@ class FlowHandler(Handler):
             if ctx is not None:
                 if self._status == 401 or (method != "GET" and 400 <= self._status < 500):
                     led.refused(ctx, self._status)
-                elif method == "GET" and self._status == 200 and ctx.path.startswith("/api/") and ctx.path != "/api/health":
+                elif method == "GET" and self._status == 200 and ctx.path.startswith("/api/") \
+                        and ctx.path not in ("/api/health", "/api/stream"):
                     led.note_read(ctx, self._sent)
 
     def _authorized(self, method: str, path: str, query: dict) -> bool:
@@ -78,6 +93,10 @@ class FlowHandler(Handler):
     def _api(self, method: str, path: str, query: dict) -> None:
         if path.startswith("/api/audit/"):
             return self._audit_api(method, path, query)
+        if path == "/api/stream" and method == "GET" and self._ctx is not None:
+            # the live stream carries every transcript line and never "finishes": count it as it flows
+            self.hub.ledger.note_read(self._ctx, 0)
+            self.wfile = _CountingWriter(self.wfile, self.hub.ledger, self._ctx)
         return super()._api(method, path, query)
 
     def _audit_api(self, method: str, path: str, query: dict) -> None:

@@ -65,6 +65,8 @@ BEGIN SELECT RAISE(ABORT, 'flow_ledger is append-only'); END;
 """
 
 # Rows written even while recording is switched off (the switch itself, refusals, the ledger's own care).
+PENDING_BYTES_MAX = 256 * 1024 * 1024   # bodies waiting to be hashed by the writer; above this they are hashed inline
+
 ALWAYS = ("settings.change", "auth.denied", "api.rejected", "audit.prune", "audit.alarm")
 
 DEFAULTS: dict[str, Any] = {
@@ -288,13 +290,15 @@ class Ledger:
         self._reads_since = time.time()
         self._last_verify_at = 0.0
         self._last_prune_day = ""
+        self._pending_bytes = 0
+        self._ev = threading.Lock()         # check-and-reserve of "this run / task already has its row"
         self._q: queue.Queue | None = None
         self._writer: threading.Thread | None = None
         if background:
             self._q = queue.Queue(maxsize=200_000)
             self._writer = threading.Thread(target=self._drain, daemon=True, name="flow-ledger")
             self._writer.start()
-            atexit.register(self.flush)
+            atexit.register(self.shutdown)
         if store is not None:
             self.attach(store)
 
@@ -312,6 +316,9 @@ class Ledger:
 
     # -- settings -------------------------------------------------------------------------------
     def settings(self) -> dict[str, Any]:
+        snap = self._settings       # read without the writer's lock: the request path must not wait for SQLite
+        if snap is not None:
+            return dict(snap)
         with self._lock:
             if self._settings is None:
                 row = self._conn.execute("SELECT value FROM flow_meta WHERE key='settings'").fetchone()
@@ -344,6 +351,9 @@ class Ledger:
         """Apply validated changes; every changed key becomes a ledger row (written before the switch flips,
         so turning recording off is itself on record)."""
         changes = self.validate_settings(changes)
+        if "recording" in changes:
+            self.flush_reads()      # close the read counters of the period that ends here
+        self.flush()
         with self._lock:
             cur = self.settings()
             changed = {k: v for k, v in changes.items() if cur.get(k) != v}
@@ -352,8 +362,10 @@ class Ledger:
             new = {**cur, **changed}
             name, kind, verified = self.identify(ctx)
             for k, v in changed.items():
-                self.append("settings.change", ctx=ctx, src=name, src_kind=kind, verified=verified, dst="hub",
-                            outcome="ok", detail={"key": k, "old": cur.get(k), "new": v})
+                # written here and now (not queued), so the change and its row cannot come apart
+                if self.append("settings.change", ctx=ctx, src=name, src_kind=kind, verified=verified, dst="hub",
+                               outcome="ok", detail={"key": k, "old": cur.get(k), "new": v}, direct=True) is None:
+                    raise ValueError("the ledger could not record this change, so it was not applied")
             self._conn.execute("INSERT INTO flow_meta(key,value) VALUES('settings',?) "
                                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (dumps(new),))
             self._settings = new
@@ -448,7 +460,7 @@ class Ledger:
                 return None
             # bodies are measured (size + SHA-256) by the writer thread: hashing a large body releases the GIL,
             # and with many request threads that turns into a queue of its own
-            defer = self._q is not None and not direct
+            defer = self._q is not None and not direct and self._pending_bytes < PENDING_BYTES_MAX
             rb, rs = req if isinstance(req, tuple) else ((None, None) if defer else measure(req))
             sb, ss = res if isinstance(res, tuple) else ((None, None) if defer else measure(res))
             det = {k: v for k, v in (detail or {}).items() if v not in (None, "", [], {})}
@@ -461,9 +473,16 @@ class Ledger:
                    "step": step or "", "outcome": outcome, "req_bytes": rb, "req_tokens": req_tokens, "req_sha256": rs,
                    "res_bytes": sb, "res_tokens": res_tokens, "res_sha256": ss, "cost_usd": cost_usd,
                    "duration_ms": duration_ms, "detail": dumps(det)}
+            for k in ("req_tokens", "res_tokens", "duration_ms"):
+                if row[k] is not None:
+                    row[k] = max(0, min(int(row[k]), 2**62))
             if defer:
-                row["_bodies"] = (None if isinstance(req, tuple) else req, None if isinstance(res, tuple) else res)
-                self._q.put_nowait(row)     # queue.Full (writer stuck for a very long time) is counted below
+                bodies = (None if isinstance(req, tuple) else req, None if isinstance(res, tuple) else res)
+                row["_bodies"], row["_held"] = bodies, sum(len(b) for b in bodies if b is not None)
+                self._pending_bytes += row["_held"]
+                self._q.put_nowait(row)
+            elif self._q is not None and not direct:
+                self._q.put_nowait(row)     # over the memory budget: measured here, still written in order     # queue.Full (writer stuck for a very long time) is counted below
             else:
                 self._write([row])
             return row
@@ -507,30 +526,56 @@ class Ledger:
                     batch.append(q.get_nowait())
             except queue.Empty:
                 pass
-            rows = [r for r in batch if r is not None]
-            try:
-                for r in rows:
+            rows = [r for r in batch if isinstance(r, dict)]
+            for r in rows:
+                try:
+                    self._pending_bytes -= r.pop("_held", 0)
                     req, res = r.pop("_bodies", (None, None))
                     if req is not None:
                         r["req_bytes"], r["req_sha256"] = measure(req)
                     if res is not None:
                         r["res_bytes"], r["res_sha256"] = measure(res)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
                 if rows:
                     self._write(rows)
-            except Exception as e:  # noqa: BLE001
-                self.errors += len(rows)
-                print(f"audit: could not write {len(rows)} rows: {type(e).__name__}: {e}", flush=True)
-            finally:
-                for _ in batch:
-                    q.task_done()
+            except Exception:  # noqa: BLE001
+                for r in rows:      # one bad row must not take the others with it: write them one by one, in order
+                    try:
+                        self._write([r])
+                    except Exception as e:  # noqa: BLE001
+                        self.errors += 1
+                        print(f"audit: could not write a {r.get('kind')} row: {type(e).__name__}: {e}", flush=True)
+            for item in batch:
+                if isinstance(item, threading.Event):
+                    item.set()      # flush() barrier: everything handed over before it is in the file
+                q.task_done()
             if any(r is None for r in batch):
                 return
 
-    def flush(self) -> None:
-        """Wait until every row handed over so far is in the file."""
-        if self._q is not None and self._writer is not None and self._writer.is_alive() \
-                and threading.current_thread() is not self._writer:
-            self._q.join()
+    def flush(self, timeout: float = 30.0) -> bool:
+        """Wait until every row handed over before this call is in the file (not for rows that arrive later)."""
+        if self._q is None or self._writer is None or not self._writer.is_alive() \
+                or threading.current_thread() is self._writer:
+            return True
+        mark = threading.Event()
+        self._q.put(mark)
+        return mark.wait(timeout)
+
+    def shutdown(self) -> None:
+        """On a normal exit: write out the read counters and the refusal counts still held in memory."""
+        try:
+            self.flush_reads()
+            with self._lock:
+                due = [(k, st[2], st[1]) for k, st in self._throttle.items() if st[1]]
+                for k, _, _ in due:
+                    self._throttle[k][1] = 0
+            for k, ctx, count in due:
+                self._write_refusal(k, ctx, count)
+            self.flush()
+        except Exception:  # noqa: BLE001
+            pass
 
     # -- store events -----------------------------------------------------------------------------
     def on_event(self, event: dict[str, Any]) -> None:
@@ -546,8 +591,12 @@ class Ledger:
         run = event["run"]
         rid, status, spec = run["id"], run["status"], run.get("spec") or {}
         if status == "running":
-            if run.get("created_at") != run.get("updated_at") or rid in self._runs or self._run_info(rid, run).get("started"):
+            if run.get("created_at") != run.get("updated_at"):
                 return
+            with self._ev:
+                if self._run_info(rid, run).get("started"):
+                    return
+                self._runs[rid]["started"] = True
             if ctx is None and run.get("created_by") == "schedule":
                 name, kind, verified = f"schedule:{clean(spec.get('schedule_id'), 40)}", "scheduler", True
             else:
@@ -576,14 +625,14 @@ class Ledger:
                         detail=det)
             return
         info = self._run_info(rid, run)
-        if info.get("finished"):
-            return
+        with self._ev:
+            if info.get("finished"):
+                return
+            info["finished"] = True     # reserved here, so two finishes arriving together write one row
         self.flush()
         with self._lock:
             if self._conn.execute("SELECT 1 FROM flow_ledger WHERE run_id=? AND kind='run.finish' LIMIT 1", (rid,)).fetchone():
-                info["finished"] = True
                 return
-        info["finished"] = True
         det = {}
         if status == "cancelled" and ctx is not None:
             det["cancelled_by"] = self.identify(ctx)[0]
@@ -613,11 +662,14 @@ class Ledger:
                             dst_host=self._host(t["agent"]), outcome="requeued",
                             detail={"retries": meta.get("retries"), "reason": clean(meta.get("last_reason"), 60)})
                 return
-            if tid in self._seen or t.get("created_at") != t.get("updated_at"):
+            if t.get("created_at") != t.get("updated_at"):
                 return
-            if len(self._seen) > 20000:
-                self._seen.clear()
-            self._seen.add(tid)
+            with self._ev:
+                if tid in self._seen:
+                    return
+                if len(self._seen) > 20000:
+                    self._seen.clear()
+                self._seen.add(tid)
             det: dict[str, Any] = {"model": clean(meta.get("model"), 48)}
             if t.get("run_id") and self.store is not None and (t.get("step") or "") not in ("run", "task"):
                 # later phases of a recipe carry earlier answers: name whose (sizes stay on this row)
@@ -765,12 +817,12 @@ class Ledger:
         except Exception:  # noqa: BLE001
             self.errors += 1
 
-    def note_read(self, ctx: Ctx, nbytes: int) -> None:
+    def note_read(self, ctx: Ctx, nbytes: int, requests: int = 1) -> None:
         """Count an answered GET. Reads are summed per caller into one `read.summary` row per period
         (a row per read would bury everything else: runners and browsers poll all day)."""
         try:
-            if ctx.internal:
-                return      # already counted as the response of the mcp.call that caused it
+            if ctx.internal or not self.settings().get("recording", True):
+                return      # internal: already counted as the response of the mcp.call that caused it
             name, kind, _ = self.identify(ctx)
             key = (name, kind, ctx.cred, ctx.remote, ctx.via)
             pclass = path_class(ctx.path)
@@ -778,10 +830,10 @@ class Ledger:
                 if key not in self._reads and len(self._reads) >= 500:
                     key = ("(many)", "unknown", "", "", ctx.via)
                 st = self._reads.setdefault(key, {"n": 0, "bytes": 0, "routes": {}})
-                st["n"] += 1
+                st["n"] += requests
                 st["bytes"] += int(nbytes or 0)
                 r = st["routes"].setdefault(pclass if len(st["routes"]) < 12 or pclass in st["routes"] else "/(other)", [0, 0])
-                r[0] += 1
+                r[0] += requests
                 r[1] += int(nbytes or 0)
         except Exception:  # noqa: BLE001
             self.errors += 1
@@ -866,15 +918,24 @@ class Ledger:
         cutoff = _iso_plus(now_iso(), -days * 86400)
         self.flush()
         with self._lock:
-            row = self._conn.execute("SELECT seq,hash,ts FROM flow_ledger WHERE ts < ? ORDER BY seq DESC LIMIT 1", (cutoff,)).fetchone()
-            if not row:
-                return 0
             first = self._conn.execute("SELECT MIN(seq) AS s FROM flow_ledger").fetchone()["s"]
-            n = row["seq"] - first + 1
-            self.append("audit.prune", src="hub", src_kind="hub", verified=True, dst="hub", outcome="ok",
-                        detail={"rows": n, "through_seq": row["seq"], "through_hash": row["hash"], "older_than_days": days}, direct=True)
-            self._conn.execute("BEGIN IMMEDIATE")
+            if first is None:
+                return 0
+            # only the unbroken run of expired rows at the start: a newer row is never dropped, whatever its seq
+            keep = self._conn.execute("SELECT MIN(seq) AS s FROM flow_ledger WHERE ts >= ?", (cutoff,)).fetchone()["s"]
+            last = (keep - 1) if keep is not None else self._conn.execute("SELECT MAX(seq) AS s FROM flow_ledger").fetchone()["s"]
+            if last < first:
+                return 0
+            row = self._conn.execute("SELECT seq,hash,ts FROM flow_ledger WHERE seq=?", (last,)).fetchone()
+            n = last - first + 1
+            note = {**{f: None for f in FIELDS}, "ts": now_iso(), "kind": "audit.prune", "src": "hub", "src_kind": "hub",
+                    "dst": "hub", "dst_host": "", "via": "internal", "cred": "", "remote": "", "verified": 1, "recipe": "",
+                    "step": "", "outcome": "ok",
+                    "detail": dumps({"rows": n, "through_seq": row["seq"], "through_hash": row["hash"], "older_than_days": days})}
+            head = self._db_head()
+            self._conn.execute("BEGIN IMMEDIATE")   # the row that says so, the anchor and the removal: all or nothing
             try:
+                head = self._insert(head, note)
                 for k, v in (("anchor", dumps({"seq": row["seq"], "hash": row["hash"], "ts": row["ts"], "at": now_iso()})),
                              ("pruned_through", str(row["seq"]))):
                     self._conn.execute("INSERT INTO flow_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
@@ -883,9 +944,11 @@ class Ledger:
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+            self._head = head
             return n
 
     def close(self) -> None:
+        atexit.unregister(self.shutdown)
         if self._q is not None and self._writer is not None and self._writer.is_alive():
             self._q.put(None)
             self._writer.join(timeout=10)
@@ -896,9 +959,10 @@ class Ledger:
 
 def verify_file(path: str | Path, witness: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Verify a ledger file without a running hub (read-only)."""
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("BEGIN")       # one snapshot for the anchor and the rows (a prune may commit meanwhile)
         a = conn.execute("SELECT value FROM flow_meta WHERE key='anchor'").fetchone()
         anchor = loads(a["value"], None) if a else None
         prev, expect = (anchor["hash"], anchor["seq"] + 1) if anchor else (GENESIS, 1)

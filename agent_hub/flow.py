@@ -5,7 +5,9 @@ threshold re-judges the past too, and nothing here stops or refuses a call.
 """
 from __future__ import annotations
 
+import math
 import sqlite3
+import statistics
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,7 +67,8 @@ def _weight(r: dict[str, Any]) -> int:
 
 def _is_call(r: dict[str, Any]) -> bool:
     k = r["kind"]
-    return k in ("task.create", "run.start", "auth.denied", "api.rejected") or \
+    # run.start is left out on purpose: its tasks (task.create) or the MCP call that started it already count
+    return k in ("task.create", "auth.denied", "api.rejected") or \
         (k == "mcp.call" and r["detail"].get("method") == "tools/call")
 
 
@@ -110,7 +113,7 @@ def compute_flags(rows: list[dict[str, Any]], s: dict[str, Any]) -> None:
     for r in rows:
         for key, b in _sizes(r):
             base.setdefault(key, []).append(b)
-    med = {k: sorted(v)[len(v) // 2] for k, v in base.items() if len(v) >= 5}
+    med = {k: int(statistics.median(v)) for k, v in base.items() if len(v) >= 5}
     for r in rows:
         for key, b in _sizes(r):
             m = med.get(key)
@@ -130,14 +133,30 @@ def compute_flags(rows: list[dict[str, Any]], s: dict[str, Any]) -> None:
                 r["flags"].append("night")
 
 
-def flagged_window(ledger: audit.Ledger, period: str) -> tuple[list[dict[str, Any]], float, float, int]:
-    """Rows of the period with flags set (judged against the 30-day baseline). -> (rows, from, to, bucket)."""
+def flagged_window(ledger: audit.Ledger, period: str) -> tuple[list[dict[str, Any]], float, float, int, bool]:
+    """Rows of the period with flags set (judged against the 30-day baseline).
+    -> (rows, from, to, bucket, truncated). The loaded window is kept for a few seconds while the ledger does
+    not change, so the summary and the entry list of one page refresh (and several viewers) share one pass."""
     span, bucket = PERIODS.get(period, PERIODS["24h"])
+    settings = ledger.settings()
+    conn = ledger.reader()
+    try:
+        mark = (conn.execute("SELECT MAX(seq) FROM flow_ledger").fetchone()[0],
+                conn.execute("SELECT COUNT(*) FROM flow_backfill").fetchone()[0], dumps(settings))
+    finally:
+        conn.close()
     now = time.time()
-    rows = load_rows(ledger, _iso(now - max(span, BASELINE_SEC)))
-    compute_flags(rows, ledger.settings())
+    cached = getattr(ledger, "_flow_window", None)
+    if cached and cached[0] == mark and now - cached[1] < 10:
+        rows, now = cached[2], cached[1]
+    else:
+        rows = load_rows(ledger, _iso(now - BASELINE_SEC), _iso(now + 1))
+        compute_flags(rows, settings)
+        ledger._flow_window = (mark, now, rows)
     start = _iso(now - span)
-    return [r for r in rows if r["ts"] >= start], now - span, now, bucket
+    live = sum(1 for r in rows if r["origin"] == "live")
+    truncated = live >= MAX_ROWS or len(rows) - live >= MAX_ROWS
+    return [dict(r) for r in rows if r["ts"] >= start], now - span, now, bucket, truncated
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -150,11 +169,11 @@ def _edge() -> dict[str, Any]:
 
 def summary(ledger: audit.Ledger, period: str = "24h") -> dict[str, Any]:
     period = period if period in PERIODS else "24h"
-    rows, t0, t1, bucket = flagged_window(ledger, period)
+    rows, t0, t1, bucket, truncated = flagged_window(ledger, period)
     edges: dict[tuple[str, str], dict[str, Any]] = {}
     nodes: dict[str, dict[str, Any]] = {}
     relays: dict[tuple[str, str], int] = {}
-    nb = int((t1 - t0) // bucket) + 1
+    nb = math.ceil((t1 - t0) / bucket)
     series: dict[str, dict[str, dict[str, list[int]]]] = {"by_agent": {}, "by_kind": {}}
     flags = {f: 0 for f in FLAGS}
     totals = {"events": len(rows), "runs": 0, **_edge(), "backfilled": 0, "unknown_caller": 0}
@@ -239,9 +258,10 @@ def summary(ledger: audit.Ledger, period: str = "24h") -> dict[str, Any]:
         nodes[e["src"]]["out_bytes"] += e["req_bytes"]
         nodes[e["src"]]["in_bytes"] += e["res_bytes"]
         nodes[e["src"]]["calls"] += e["calls"]
-        nodes[e["dst"]]["in_bytes"] += e["req_bytes"]
-        nodes[e["dst"]]["out_bytes"] += e["res_bytes"]
-        nodes[e["dst"]]["calls"] += e["calls"]
+        if e["dst"] != e["src"]:        # a call to oneself is one call, not two
+            nodes[e["dst"]]["in_bytes"] += e["req_bytes"]
+            nodes[e["dst"]]["out_bytes"] += e["res_bytes"]
+            nodes[e["dst"]]["calls"] += e["calls"]
     totals["cost_usd"] = round(totals["cost_usd"], 6)
     totals["flagged"] = sum(1 for r in rows if r["flags"])
 
@@ -260,6 +280,7 @@ def summary(ledger: audit.Ledger, period: str = "24h") -> dict[str, Any]:
 
     return {
         "period": period, "from": _iso(t0), "to": _iso(t1), "recording": ledger.settings()["recording"],
+        "truncated": truncated,     # true = more rows in 30 days than one pass loads; the numbers are then a lower bound
         "totals": totals, "flags": flags,
         "nodes": sorted(nodes.values(), key=lambda n: -(n["out_bytes"] + n["in_bytes"])),
         "edges": sorted(edges.values(), key=lambda e: -(e["req_bytes"] + e["res_bytes"])),
@@ -274,7 +295,7 @@ def summary(ledger: audit.Ledger, period: str = "24h") -> dict[str, Any]:
 def entries(ledger: audit.Ledger, period: str = "24h", *, src: str = "", dst: str = "", kind: str = "",
             failed: bool = False, flagged: bool = False, limit: int = 100, offset: int = 0) -> dict[str, Any]:
     period = period if period in PERIODS else "24h"
-    rows, _, _, _ = flagged_window(ledger, period)
+    rows, _, _, _, truncated = flagged_window(ledger, period)
     rows.reverse()
     out = [r for r in rows
            if (not src or r["src"] == src) and (not dst or r["dst"] == dst)
@@ -284,7 +305,7 @@ def entries(ledger: audit.Ledger, period: str = "24h", *, src: str = "", dst: st
     page = out[offset:offset + limit]
     for r in page:
         r["id"] = ("L" if r["origin"] == "live" else "B") + str(abs(r["seq"]))
-    return {"period": period, "total": len(out), "offset": offset, "limit": limit, "entries": page,
+    return {"period": period, "total": len(out), "offset": offset, "limit": limit, "entries": page, "truncated": truncated,
             "kinds": sorted({r["kind"] for r in rows}), "srcs": sorted({r["src"] for r in rows}),
             "dsts": sorted({r["dst"] for r in rows})}
 
@@ -334,12 +355,18 @@ def backfill(audit_db: str | Path, hub_db: str | Path) -> dict[str, int]:
     dst.row_factory = sqlite3.Row
     try:
         dst.executescript(audit.SCHEMA)
-        live_runs = {r[0] for r in dst.execute("SELECT DISTINCT run_id FROM flow_ledger WHERE run_id IS NOT NULL AND kind='run.start'")}
-        live_tasks = {r[0] for r in dst.execute("SELECT DISTINCT task_id FROM flow_ledger WHERE task_id IS NOT NULL AND kind='task.create'")}
+        # what the live ledger already holds, per event: a task made before the ledger existed but finished after
+        # it has a live finish and only its creation is rebuilt (nothing is counted twice, nothing is left out)
+        live = {(r[0], r[1]) for r in dst.execute(
+            "SELECT DISTINCT kind, COALESCE(task_id, run_id) FROM flow_ledger WHERE kind IN ('run.start','run.finish','task.create','task.finish')")}
+        live_runs = {i for k, i in live if k == "run.start"}
+        live_tasks = {i for k, i in live if k == "task.create"}
         agents = {r["name"]: r["host"] for r in src.execute("SELECT name,host FROM agents")}
         rows: list[dict[str, Any]] = []
 
         def add(ts: str, kind: str, **kw: Any) -> None:
+            if (kind, kw.get("task_id") or kw.get("run_id")) in live:
+                return
             rb, rsha = audit.measure(kw.pop("req", None))
             sb, ssha = audit.measure(kw.pop("res", None))
             detail = {k: v for k, v in (kw.pop("detail", None) or {}).items() if v not in (None, "", [], {})}
@@ -352,8 +379,6 @@ def backfill(audit_db: str | Path, hub_db: str | Path) -> dict[str, int]:
         for r in src.execute("SELECT * FROM runs ORDER BY created_at"):
             name, kind, _ = audit.classify_name(r["created_by"], agents)
             origin[r["id"]] = (name, kind, r["recipe"])
-            if r["id"] in live_runs:
-                continue
             spec = loads(r["spec"], {}) or {}
             base = dict(src=name, src_kind=kind, dst="hub", run_id=r["id"], recipe=r["recipe"])
             parts = spec.get("solvers") or spec.get("members") or spec.get("agents") or ([spec["agent"]] if spec.get("agent") else [])
@@ -366,8 +391,6 @@ def backfill(audit_db: str | Path, hub_db: str | Path) -> dict[str, int]:
                 add(r["updated_at"], "run.finish", **base, outcome={"done": "ok"}.get(r["status"], r["status"]),
                     res=r["summary"] or None, duration_ms=audit._ms_between(r["created_at"], r["updated_at"]))
         for t in src.execute("SELECT * FROM tasks ORDER BY created_at"):
-            if t["id"] in live_tasks:
-                continue
             name, kind, recipe = origin.get(t["run_id"] or "", ("unknown", "unknown", ""))
             meta = loads(t["meta"], {}) or {}
             base = dict(src=name, src_kind=kind, dst=audit.clean(t["agent"], 80), run_id=t["run_id"], task_id=t["id"],
