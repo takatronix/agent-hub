@@ -192,7 +192,9 @@ class OAuthBadUrlTest(_Base):
         self.assertEqual(oauth.normalize_mcp_url("https://hub.example/mcp/"), "https://hub.example/mcp")
         self.assertEqual(oauth.normalize_mcp_url("http://127.0.0.1:9/mcp"), "http://127.0.0.1:9/mcp")
         for bad in ("", "https://hub.example", "https://hub.example/other", "https://u:p@hub.example/mcp",
-                    "https://hub.example/mcp?x=1", "ftp://hub.example/mcp", "http://hub.example/mcp"):
+                    "https://hub.example/mcp?x=1", "ftp://hub.example/mcp", "http://hub.example/mcp",
+                    "https://hub.example:99999/mcp", "https://hub.example:abc/mcp", "https://hub exa.mple/mcp",
+                    "https://@hub.example/mcp", "https://hub.example/mcp#x", "https://hub_x!.example/mcp"):
             with self.assertRaises(ValueError, msg=bad):
                 oauth.normalize_mcp_url(bad)
 
@@ -228,13 +230,30 @@ class OAuthFlowTest(_Base):
         self.assertEqual(self.get_json("/mcp/oauth/other")[0].status, 401)
 
     def test_full_flow_then_mcp(self):
-        r, reg = self.register()
+        # like a real client: start from the 401 and follow only what the hub advertises (on the port it really has)
+        global MCP_URL
+        real = f"http://127.0.0.1:{self.port}"
+        self.hub.oauth.mcp_url, self.hub.oauth.issuer = real + "/mcp", real
+        old_url, MCP_URL = MCP_URL, real + "/mcp"
+        self.addCleanup(lambda: globals().__setitem__("MCP_URL", old_url))
+
+        def local(url):
+            self.assertTrue(url.startswith(real + "/"), url)
+            return url[len(real):]
+
+        r, _ = self.mcp(None)
+        prm_url = re.fullmatch(r'Bearer resource_metadata="([^"]+)"', r.getheader("WWW-Authenticate")).group(1)
+        prm = self.get_json(local(prm_url))[1]
+        self.assertEqual(prm["resource"], MCP_URL)
+        asm = self.get_json(local(prm["authorization_servers"][0] + "/.well-known/oauth-authorization-server"))[1]
+        self.assertEqual(asm["issuer"], prm["authorization_servers"][0])
+        r, reg = self.post_json(local(asm["registration_endpoint"]), {"client_name": "Claude", "redirect_uris": [REDIRECT]})
         self.assertEqual(r.status, 201)
         self.assertEqual(reg["token_endpoint_auth_method"], "none")
         self.assertNotIn("client_secret", reg)
         verifier, challenge = self.pkce()
         params = self.auth_params(reg["client_id"], challenge)
-        r, page = self.http("GET", "/mcp/oauth/authorize?" + urlencode(params))
+        r, page = self.http("GET", local(asm["authorization_endpoint"]) + "?" + urlencode(params))
         self.assertEqual(r.status, 200)
         self.assertEqual(r.getheader("X-Frame-Options"), "DENY")
         self.assertEqual(r.getheader("Cache-Control"), "no-store")
@@ -244,11 +263,20 @@ class OAuthFlowTest(_Base):
         self.assertIn("claude.ai", text)
         code_word = self.passcode()
         self.assertRegex(code_word, r"^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$")
-        r, _ = self.consent(params, " " + code_word.lower().replace("-", " ") + " ")   # typed loosely
+        # submit what the page really rendered: its form, its hidden fields, its action
+        form = re.search(r'<form method="post" action="([^"]+)"', text)
+        self.assertEqual(form.group(1), "/mcp/oauth/authorize")
+        import html as html_mod
+        fields = {k: html_mod.unescape(v) for k, v in re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', text)}
+        self.assertEqual(fields, params)
+        fields["passcode"] = " " + code_word.lower().replace("-", " ") + " "       # typed loosely
+        r, _ = self.post_form(form.group(1), fields)
         back = self.code_from(r)
         self.assertEqual(back["state"], "st-123")
-        r, tok = self.token_req(grant_type="authorization_code", code=back["code"], redirect_uri=REDIRECT,
-                                client_id=reg["client_id"], code_verifier=verifier, resource=MCP_URL)
+        r, out = self.post_form(local(asm["token_endpoint"]), dict(
+            grant_type="authorization_code", code=back["code"], redirect_uri=REDIRECT,
+            client_id=reg["client_id"], code_verifier=verifier, resource=MCP_URL))
+        tok = json.loads(out)
         self.assertEqual(r.status, 200)
         self.assertEqual(r.getheader("Cache-Control"), "no-store")
         self.assertEqual((tok["token_type"], tok["expires_in"], tok["scope"]), ("Bearer", 3600, "mcp"))
@@ -272,10 +300,18 @@ class OAuthFlowTest(_Base):
         self.assertEqual(self.mcp(None, headers={"X-Hub-Token": at})[0].status, 401)
         self.assertEqual(self.get_json("/?token=" + at)[0].status, 401)
 
-        # only hashes are stored
-        dump = json.dumps([dict(x) for x in self.store._conn.execute("SELECT * FROM oauth_grants").fetchall()])
-        self.assertNotIn(at, dump)
-        self.assertNotIn(tok["refresh_token"], dump)
+        # only SHA-256 hashes are stored
+        row = dict(self.store._conn.execute("SELECT * FROM oauth_grants").fetchone())
+        sha = lambda s: hashlib.sha256(s.encode()).hexdigest()  # noqa: E731
+        self.assertEqual((row["access_hash"], row["refresh_hash"], row["code_hash"]),
+                         (sha(at), sha(tok["refresh_token"]), sha(back["code"])))
+        self.assertEqual(row["resource"], MCP_URL)
+        dump = json.dumps(row)
+        for secret in (at, tok["refresh_token"], back["code"], verifier, challenge):
+            self.assertNotIn(secret, dump)
+        listed = json.dumps(self.get_json("/api/oauth/grants", token="write-tok")[1])
+        for secret in (at, tok["refresh_token"], back["code"], sha(at), sha(tok["refresh_token"])):
+            self.assertNotIn(secret, listed)
         # nothing secret went to the log
         joined = "\n".join(self.logs)
         for secret in (code_word, code_word.replace("-", ""), back["code"], at, tok["refresh_token"], verifier, challenge, "st-123"):
@@ -395,12 +431,22 @@ class OAuthFlowTest(_Base):
         old, new = self.passcode(), self.passcode()
         self.assertEqual(self.consent(params, old)[0].status, 403)
         self.assertEqual(self.consent(params, new)[0].status, 302)
-        # five wrong tries throw it away (the one above already counted against nothing: fresh passcode)
+        # four wrong tries are forgiven, the fifth throws the passcode away ("1" is never in a passcode)
+        word = self.passcode()
+        for _ in range(oauth.PASSCODE_MAX_FAILS - 1):
+            self.assertEqual(self.consent(params, "1111-1111")[0].status, 403)
+        self.assertEqual(self.consent(params, word)[0].status, 302)
         word = self.passcode()
         for _ in range(oauth.PASSCODE_MAX_FAILS):
-            self.assertEqual(self.consent(params, "ZZZZ-ZZZZ")[0].status, 403)
+            self.assertEqual(self.consent(params, "1111-1111")[0].status, 403)
         self.assertEqual(self.consent(params, word)[0].status, 403)
         self.assertEqual(self.consent(params, "")[0].status, 403)
+        # a log that cannot be written never keeps a passcode alive
+        word = self.passcode()
+        self.hub.oauth._sink = lambda line: (_ for _ in ()).throw(BrokenPipeError())
+        for _ in range(oauth.PASSCODE_MAX_FAILS):
+            self.assertEqual(self.consent(params, "1111-1111")[0].status, 403)
+        self.assertEqual(self.consent(params, word)[0].status, 403)
 
     def test_passcode_needs_the_write_token(self):
         _, tok = self.connect()
@@ -435,6 +481,12 @@ class OAuthFlowTest(_Base):
         client_id, tok = self.connect()
         r, tok2 = self.token_req(grant_type="refresh_token", refresh_token=tok["refresh_token"], client_id=client_id)
         self.assertEqual(r.status, 200)
+        # right after the rotation: refused, but the connection lives (the same client racing itself)
+        r, res = self.token_req(grant_type="refresh_token", refresh_token=tok["refresh_token"], client_id=client_id)
+        self.assertEqual((r.status, res["error"]), (400, "invalid_grant"))
+        self.assertEqual(self.mcp(tok2["access_token"])[0].status, 200)
+        # later: someone holds a copy → the whole connection is cut
+        self.now += oauth.REFRESH_REUSE_GRACE + 1
         r, res = self.token_req(grant_type="refresh_token", refresh_token=tok["refresh_token"], client_id=client_id)
         self.assertEqual((r.status, res["error"]), (400, "invalid_grant"))
         self.assertEqual(self.mcp(tok2["access_token"])[0].status, 401)
@@ -569,13 +621,99 @@ class OAuthFlowTest(_Base):
         logged = err.getvalue()
         self.assertIn("POST /mcp?… ", logged)
         self.assertIn("GET /mcp/oauth/authorize?… ", logged)
-        self.assertIn("GET /api/agents?limit=7 ", logged)           # the tailnet-only side logs as before
-        for secret in (tok["access_token"], "mcp-tok", "st-secret", "y-secret", challenge, client_id):
+        self.assertIn("GET /api/agents?… ", logged)                 # while OAuth is on, no query at all is logged
+        for secret in (tok["access_token"], "mcp-tok", "st-secret", "y-secret", challenge, client_id, "limit=7"):
             self.assertNotIn(secret, logged)
-        # a nonsense Content-Length gets a plain 400 instead of a dropped connection
-        r, out = self.http("POST", "/mcp/oauth/token", headers={"Content-Length": "abc"})
-        self.assertEqual(r.status, 400)
+        # framing the hub does not understand gets a plain 400 and nothing is acted on
+        form = urlencode({"grant_type": "refresh_token", "refresh_token": tok["refresh_token"]}).encode()
+        for headers in ({"Content-Length": "abc"}, {"Content-Length": "-5"}, {"Transfer-Encoding": "chunked"}):
+            r, out = self.http("POST", "/mcp/oauth/token", form, headers=headers)
+            self.assertEqual(r.status, 400, headers)
+        import socket
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)       # a body cut short
+        s.sendall(b"POST /mcp/oauth/token HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % (len(form) + 10) + form)
+        s.shutdown(socket.SHUT_WR)
+        self.assertIn(b" 400 ", s.recv(4096).split(b"\r\n")[0])
+        s.close()
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)       # too big: refused before the body is sent
+        s.sendall(b"POST /mcp/oauth/register HTTP/1.1\r\nHost: x\r\nContent-Length: 999999\r\n\r\n")
+        self.assertIn(b" 413 ", s.recv(4096).split(b"\r\n")[0])
+        s.close()
+        self.assertEqual(self.mcp(tok["access_token"])[0].status, 200)         # none of those rotated anything
+        self.assertEqual(self.token_req(grant_type="refresh_token", refresh_token=tok["refresh_token"])[0].status, 200)
+        self.assertEqual(self.token_req()[1]["error"], "invalid_request")
+
+    def test_replay_long_after_and_after_restart_still_cuts(self):
+        _, reg = self.register()
+        verifier, challenge = self.pkce()
+        params = self.auth_params(reg["client_id"], challenge)
+        back = self.code_from(self.consent(params, self.passcode())[0])
+        args = dict(grant_type="authorization_code", code=back["code"], client_id=reg["client_id"], code_verifier=verifier)
+        r, tok = self.token_req(**args)
+        self.assertEqual(r.status, 200)
+        self.now += 3600 * 5
+        self.code_from(self.consent(params, self.passcode())[0])        # another authorization cleans old codes up
+        r, tok = self.token_req(grant_type="refresh_token", refresh_token=tok["refresh_token"])
+        # the hub restarts: nothing in memory survives
+        self.hub.oauth = oauth.OAuth(self.store, MCP_URL, clock=lambda: self.now, log=self.logs.append)
+        self.assertEqual(self.mcp(tok["access_token"])[0].status, 200)
+        r, res = self.token_req(**args)                                 # the old code comes back
+        self.assertEqual((r.status, res["error"]), (400, "invalid_grant"))
+        self.assertEqual(self.mcp(tok["access_token"])[0].status, 401)
+        r, res = self.token_req(grant_type="refresh_token", refresh_token=tok["refresh_token"])
+        self.assertEqual((r.status, res["error"]), (400, "invalid_grant"))
+
+    def test_tokens_die_when_the_configured_resource_changes(self):
+        client_id, tok = self.connect()
+        self.hub.oauth = oauth.OAuth(self.store, "https://other.example/mcp", clock=lambda: self.now, log=self.logs.append)
+        self.assertEqual(self.mcp(tok["access_token"])[0].status, 401)
+        r, res = self.token_req(grant_type="refresh_token", refresh_token=tok["refresh_token"])
+        self.assertEqual((r.status, res["error"]), (400, "invalid_grant"))
         self.assertEqual(self.mcp("mcp-tok")[0].status, 200)
+
+    def test_outstanding_code_keeps_its_client_through_cleanup(self):
+        _, reg = self.register()
+        self.now += 2 * 86400
+        verifier, challenge = self.pkce()
+        back = self.code_from(self.consent(self.auth_params(reg["client_id"], challenge), self.passcode())[0])
+        self.assertEqual(self.register(client_name="someone else")[0].status, 201)      # runs the cleanup
+        r, tok = self.token_req(grant_type="authorization_code", code=back["code"], client_id=reg["client_id"],
+                                code_verifier=verifier)
+        self.assertEqual(r.status, 200)
+
+    def test_races_have_one_winner(self):
+        def together(n, fn):
+            gate, out = threading.Barrier(n), [None] * n
+
+            def run(i):
+                gate.wait()
+                out[i] = fn()
+            threads = [threading.Thread(target=run, args=(i,)) for i in range(n)]
+            [t.start() for t in threads]
+            [t.join() for t in threads]
+            return out
+
+        _, reg = self.register()
+        verifier, challenge = self.pkce()
+        params = self.auth_params(reg["client_id"], challenge)
+        # one passcode, eight simultaneous consents: one code
+        word = self.passcode()
+        got = together(8, lambda: self.consent(params, word)[0])
+        self.assertEqual(sorted(r.status for r in got), [302] + [403] * 7)
+        back = self.code_from(next(r for r in got if r.status == 302))
+        # one code, eight simultaneous exchanges: one grant — and the losers are replays, so even that one is cut
+        args = dict(grant_type="authorization_code", code=back["code"], client_id=reg["client_id"], code_verifier=verifier)
+        got = together(8, lambda: self.token_req(**args))
+        self.assertEqual(sorted(r.status for r, _ in got), [200] + [400] * 7)
+        self.assertEqual(self.store._conn.execute("SELECT COUNT(*) AS n FROM oauth_grants").fetchone()["n"], 1)
+        # one refresh token, eight simultaneous refreshes: one rotation
+        _, tok = self.connect()
+        got = together(8, lambda: self.token_req(grant_type="refresh_token", refresh_token=tok["refresh_token"]))
+        self.assertEqual(sorted(r.status for r, _ in got), [200] + [400] * 7)
+        winner = next(t for r, t in got if r.status == 200)
+        self.assertEqual(self.mcp(winner["access_token"])[0].status, 200)   # racing itself does not cut the connection
+        live = self.store._conn.execute("SELECT COUNT(*) AS n FROM oauth_grants WHERE revoked_at IS NULL").fetchone()["n"]
+        self.assertEqual(live, 1)       # (the code shown eight times at once above did cut its own grant)
 
     def test_client_table_is_capped_and_keeps_connected_clients(self):
         client_id, tok = self.connect()

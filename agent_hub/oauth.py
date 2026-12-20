@@ -40,6 +40,7 @@ PASSCODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # I O 0 1 は紛らわ�
 CODE_TTL = 120              # 認可コード: 2 分
 ACCESS_TTL = 3600           # アクセストークン: 1 時間
 REFRESH_TTL = 30 * 86400    # 更新トークン: 30 日（使うたびに新しい物に替わり、期限も延びる）
+REFRESH_REUSE_GRACE = 30    # 替えた直後の古い更新トークンは断るだけ（同じ客の同時の更新・送り直し）。その後に来たら漏れと見て切る
 MAX_CLIENTS = 50
 REGISTER_PER_HOUR = 10
 MAX_BODY = 16 * 1024
@@ -69,9 +70,13 @@ CREATE TABLE IF NOT EXISTS oauth_grants (
   access_expires REAL NOT NULL,
   refresh_hash TEXT NOT NULL UNIQUE,
   refresh_expires REAL NOT NULL,
-  prev_refresh_hash TEXT
+  prev_refresh_hash TEXT,
+  code_hash TEXT,
+  rotated_at REAL,
+  resource TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS oauth_grants_prev ON oauth_grants(prev_refresh_hash);
+CREATE INDEX IF NOT EXISTS oauth_grants_code ON oauth_grants(code_hash);
 """
 
 Response = tuple[int, dict[str, str], bytes]
@@ -118,11 +123,20 @@ def _loggable_uri(uri: Any) -> str:
 
 def normalize_mcp_url(value: str | None) -> str:
     """The externally visible URL of the MCP endpoint, e.g. https://<host>/mcp. Raises ValueError when unusable."""
-    u = urlsplit((value or "").strip())
+    text = (value or "").strip()
+    if any(ch.isspace() or not ch.isprintable() for ch in text) or "\\" in text:
+        raise ValueError("空白や制御文字の無い URL にする")
+    u = urlsplit(text)
+    try:
+        u.port      # raises on a port that is not a number in range
+    except ValueError:
+        raise ValueError("ポート番号がおかしい") from None
+    if not re.fullmatch(r"[A-Za-z0-9.-]+|[0-9A-Fa-f:]+", u.hostname or ""):
+        raise ValueError("ホスト名がおかしい")
     local = u.hostname in ("127.0.0.1", "localhost", "::1")
     if u.scheme != "https" and not (u.scheme == "http" and local):
         raise ValueError("https の URL が要る（http は 127.0.0.1 / localhost の試し用だけ）")
-    if not u.hostname or u.username or u.password or u.query or u.fragment:
+    if not u.hostname or u.username is not None or u.password is not None or u.query or u.fragment:
         raise ValueError("ホスト名だけの URL にする（ユーザー名・クエリ・# は付けない）")
     if u.path.rstrip("/") != "/mcp":
         raise ValueError("パスは /mcp にする（例: https://<host>/mcp）")
@@ -136,13 +150,18 @@ class OAuth:
         self.issuer = self.mcp_url[: -len("/mcp")]       # authorization server = same origin
         self.store = store
         self.clock = clock
-        self._log = log or (lambda line: print(f"oauth: {line}", flush=True))
-        self._lock = threading.RLock()
+        self._sink = log or (lambda line: print(f"oauth: {line}", flush=True))
+        self._lock = threading.RLock()                   # order: self._lock, then store.lock — never the other way
         self._passcode: dict[str, Any] | None = None     # {hash, expires, fails} — memory only
-        self._codes: dict[str, dict[str, Any]] = {}      # sha256(code) -> record — memory only
+        self._codes: dict[str, dict[str, Any]] = {}      # sha256(code) -> record, until redeemed or expired — memory only
         self._register_times: deque[float] = deque()
-        self._touched: dict[str, float] = {}
         store._conn.executescript(SCHEMA)
+
+    def _log(self, line: str) -> None:
+        try:
+            self._sink(line)
+        except Exception:  # noqa: BLE001 - a closed stdout must never change what OAuth decides
+            pass
 
     # -- routing --------------------------------------------------------------
     def is_public_path(self, path: str) -> bool:
@@ -247,11 +266,12 @@ class OAuth:
                 self._passcode = None          # single use
                 return True
             pc["fails"] += 1
-            self._log(f"合言葉が違う（{pc['fails']}/{PASSCODE_MAX_FAILS}）")
-            if pc["fails"] >= PASSCODE_MAX_FAILS:
+            fails = pc["fails"]
+            if fails >= PASSCODE_MAX_FAILS:
                 self._passcode = None
-                self._log("まちがいが続いたので、その合言葉を捨てた（出し直す）")
-            return False
+        self._log(f"合言葉が違う（{fails}/{PASSCODE_MAX_FAILS}）" + ("。まちがいが続いたので、その合言葉を捨てた（出し直す）"
+                                                                 if fails >= PASSCODE_MAX_FAILS else ""))
+        return False
 
     # -- dynamic client registration (RFC 7591) ------------------------------------
     def register(self, body: bytes) -> dict[str, Any]:
@@ -280,13 +300,14 @@ class OAuth:
                 self._prune(now)
                 c = self.store._conn
                 if c.execute("SELECT COUNT(*) AS n FROM oauth_clients").fetchone()["n"] >= MAX_CLIENTS:
-                    idle = c.execute(
+                    waiting = self._clients_with_codes(now)
+                    idle = next((r["client_id"] for r in c.execute(
                         "SELECT client_id FROM oauth_clients WHERE client_id NOT IN "
                         "(SELECT client_id FROM oauth_grants WHERE revoked_at IS NULL AND refresh_expires > ?) "
-                        "ORDER BY created_at LIMIT 1", (now,)).fetchone()
+                        "ORDER BY created_at", (now,)).fetchall() if r["client_id"] not in waiting), None)
                     if idle is None:
                         raise OAuthError("temporarily_unavailable", "client table is full", 429)
-                    c.execute("DELETE FROM oauth_clients WHERE client_id=?", (idle["client_id"],))
+                    c.execute("DELETE FROM oauth_clients WHERE client_id=?", (idle,))
                 client_id = "hubc_" + secrets.token_urlsafe(16)
                 c.execute("INSERT INTO oauth_clients(client_id, name, redirect_uris, created_at) VALUES (?,?,?,?)",
                           (client_id, name, dumps(uris), now))
@@ -303,13 +324,20 @@ class OAuth:
             return None
         return {"client_id": row["client_id"], "name": row["name"], "redirect_uris": loads(row["redirect_uris"], [])}
 
+    def _clients_with_codes(self, now: float) -> set[str]:
+        """Clients in the middle of connecting (a code is out and still good). Call with self._lock held."""
+        return {r["client_id"] for r in self._codes.values() if now < r["expires"]}
+
     def _prune(self, now: float) -> None:
-        """Drop registrations nobody finished (1 day) and grants dead for 30 days."""
+        """Drop registrations nobody finished (1 day) and grants dead for 30 days. Call with self._lock held."""
         c = self.store._conn
         c.execute("DELETE FROM oauth_grants WHERE (revoked_at IS NOT NULL AND revoked_at < ?) OR refresh_expires < ?",
                   (now - 30 * 86400, now - 30 * 86400))
-        c.execute("DELETE FROM oauth_clients WHERE created_at < ? AND client_id NOT IN (SELECT client_id FROM oauth_grants)",
-                  (now - 86400,))
+        waiting = self._clients_with_codes(now)
+        for r in c.execute("SELECT client_id FROM oauth_clients WHERE created_at < ? AND client_id NOT IN "
+                           "(SELECT client_id FROM oauth_grants)", (now - 86400,)).fetchall():
+            if r["client_id"] not in waiting:
+                c.execute("DELETE FROM oauth_clients WHERE client_id=?", (r["client_id"],))
 
     # -- authorization endpoint ----------------------------------------------------
     def _authorize(self, p: dict[str, str], passcode: str | None) -> Response:
@@ -335,18 +363,22 @@ class OAuth:
             return back("invalid_request", "PKCE with code_challenge_method=S256 is required")
         if "resource" in p and p["resource"].rstrip("/") != self.mcp_url:
             return back("invalid_target", "unknown resource")
+        if len(state or "") > 2048 or len(p.get("scope") or "") > 512:
+            return back("invalid_request", "state or scope is too long")    # the consent form must fit its own POST
         if passcode is None:
             return self._consent(client, p, "")
         if not self._consume_passcode(passcode):
             return self._consent(client, p, "合言葉が違うか、切れています。端末で出し直して、もう一度入れてください。", status=403)
         code = secrets.token_urlsafe(32)
-        now = self.clock()
         with self._lock:
-            for h in [h for h, r in self._codes.items() if r["expires"] + 600 < now]:
+            now = self.clock()
+            for h in [h for h, r in self._codes.items() if now >= r["expires"]]:
                 del self._codes[h]
+            if self._client(client["client_id"]) is None:       # gone while the owner was typing
+                return self._page("この接続は受けられません", "登録が消えています。Claude の画面でコネクタを追加し直してください。", status=400)
             self._codes[_sha(code)] = {"client_id": client["client_id"], "client_name": client["name"],
                                        "redirect_uri": redirect_uri, "challenge": p["code_challenge"],
-                                       "expires": now + CODE_TTL, "used": False, "grant_id": None}
+                                       "expires": now + CODE_TTL}
         self._log(f"オーナーが許可した: {client['name'] or '(名前なし)'}")
         args = {"code": code}
         if state is not None:
@@ -388,6 +420,8 @@ button{{font-size:1.05rem;padding:.55rem 1.2rem;margin-left:.5rem}}.err{{color:#
     # -- token endpoint ------------------------------------------------------------
     def token(self, p: dict[str, str]) -> dict[str, Any]:
         grant_type = p.get("grant_type")
+        if not grant_type:
+            raise OAuthError("invalid_request", "grant_type is required")
         if "resource" in p and p["resource"].rstrip("/") != self.mcp_url:
             raise OAuthError("invalid_target", "unknown resource")
         if grant_type == "authorization_code":
@@ -397,18 +431,21 @@ button{{font-size:1.05rem;padding:.55rem 1.2rem;margin-left:.5rem}}.err{{color:#
         raise OAuthError("unsupported_grant_type", "authorization_code or refresh_token")
 
     def _exchange_code(self, p: dict[str, str]) -> dict[str, Any]:
-        now = self.clock()
         bad = OAuthError("invalid_grant", "authorization code is invalid, expired or already used")
+        code_hash = _sha(p.get("code") or "")
         with self._lock:
-            rec = self._codes.get(_sha(p.get("code") or ""))
+            now = self.clock()
+            rec = self._codes.pop(code_hash, None)      # single use: gone from here whatever happens next
             if rec is None:
+                # Not waiting. If it is a code that was already redeemed, it leaked: cut what it produced
+                # (RFC 6749 §4.1.2). The hash stays with the grant, so this holds after a restart too.
+                with self.store.lock:
+                    used = self.store._conn.execute(
+                        "SELECT id FROM oauth_grants WHERE code_hash=? AND revoked_at IS NULL", (code_hash,)).fetchone()
+                    cut = used is not None and self._revoke(used["id"])
+                if cut:
+                    self._log(f"使い済みの認可コードがまた来たので、つながりを切った: {used['id']}")
                 raise bad
-            if rec["used"]:
-                # A code shown twice means it leaked: kill what the first use produced (RFC 6749 §4.1.2).
-                if rec["grant_id"] and self._revoke(rec["grant_id"]):
-                    self._log(f"使い済みの認可コードがまた来たので、つながりを切った: {rec['grant_id']}")
-                raise bad
-            rec["used"] = True                  # single use, whatever happens next
             if now >= rec["expires"]:
                 raise bad
             if p.get("client_id") != rec["client_id"]:
@@ -428,36 +465,40 @@ button{{font-size:1.05rem;padding:.55rem 1.2rem;margin-left:.5rem}}.err{{color:#
                     raise bad
                 self.store._conn.execute(
                     "INSERT INTO oauth_grants(id, client_id, client_name, created_at, last_used_at, access_hash,"
-                    " access_expires, refresh_hash, refresh_expires) VALUES (?,?,?,?,?,?,?,?,?)",
+                    " access_expires, refresh_hash, refresh_expires, code_hash, resource) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (grant_id, rec["client_id"], rec["client_name"], now, None, _sha(access), now + ACCESS_TTL,
-                     _sha(refresh), now + REFRESH_TTL))
+                     _sha(refresh), now + REFRESH_TTL, code_hash, self.mcp_url))
                 self._prune(now)                # after the insert: this client now has a grant and stays
-            rec["grant_id"] = grant_id
         self._log(f"つながった: {grant_id}（{rec['client_name'] or '名前なし'}）")
         return self._token_response(access, refresh)
 
     def _refresh(self, p: dict[str, str]) -> dict[str, Any]:
-        now = self.clock()
         bad = OAuthError("invalid_grant", "refresh token is invalid, expired or revoked")
         h = _sha(p.get("refresh_token") or "")
+        reused = None
         with self.store.lock:
+            now = self.clock()
             c = self.store._conn
             row = c.execute("SELECT * FROM oauth_grants WHERE refresh_hash=?", (h,)).fetchone()
             if row is None:
-                old = c.execute("SELECT id FROM oauth_grants WHERE prev_refresh_hash=? AND revoked_at IS NULL", (h,)).fetchone()
-                if old is not None:
-                    # The token before the current one came back: someone holds a copy. Cut the whole grant.
-                    self._revoke(old["id"])
-                    self._log(f"替えた後の古い更新トークンが来たので、つながりを切った: {old['id']}")
-                raise bad
-            if row["revoked_at"] is not None or now >= row["refresh_expires"]:
+                old = c.execute("SELECT id, rotated_at FROM oauth_grants WHERE prev_refresh_hash=? AND revoked_at IS NULL",
+                                (h,)).fetchone()
+                # The token before the current one came back. Right after the rotation it is the same client racing
+                # itself or resending: refuse, no more. Later it means someone holds a copy: cut the whole grant.
+                if old is not None and now - (old["rotated_at"] or 0.0) > REFRESH_REUSE_GRACE and self._revoke(old["id"]):
+                    reused = old["id"]
+            elif row["revoked_at"] is not None or now >= row["refresh_expires"] or row["resource"] != self.mcp_url:
+                row = None
+            if row is None:
+                if reused:
+                    self._log(f"替えた後の古い更新トークンが来たので、つながりを切った: {reused}")
                 raise bad
             if "client_id" in p and p["client_id"] != row["client_id"]:
                 raise bad                       # a public client may leave it out; a wrong one is refused
             access, refresh = self._new_tokens()
             c.execute("UPDATE oauth_grants SET access_hash=?, access_expires=?, refresh_hash=?, refresh_expires=?,"
-                      " prev_refresh_hash=?, last_used_at=? WHERE id=?",
-                      (_sha(access), now + ACCESS_TTL, _sha(refresh), now + REFRESH_TTL, h, now, row["id"]))
+                      " prev_refresh_hash=?, rotated_at=?, last_used_at=? WHERE id=?",
+                      (_sha(access), now + ACCESS_TTL, _sha(refresh), now + REFRESH_TTL, h, now, now, row["id"]))
         return self._token_response(access, refresh)
 
     @staticmethod
@@ -471,21 +512,20 @@ button{{font-size:1.05rem;padding:.55rem 1.2rem;margin-left:.5rem}}.err{{color:#
 
     # -- resource server side --------------------------------------------------------
     def check_access(self, token: str | None) -> bool:
-        """True when `token` is a live access token. Only POST /mcp asks."""
+        """True when `token` is a live access token issued for this resource. Only POST /mcp asks."""
         if not token or not token.startswith("hubat_"):
             return False
-        now = self.clock()
-        row = self.store._conn.execute(
-            "SELECT id, access_expires, revoked_at FROM oauth_grants WHERE access_hash=?", (_sha(token),)).fetchone()
-        if row is None or row["revoked_at"] is not None or now >= row["access_expires"]:
-            return False
-        with self._lock:
-            stale = now - self._touched.get(row["id"], 0.0) > 60
-            if stale:
-                self._touched[row["id"]] = now
-        if stale:  # at most one small write a minute per grant
-            self.store._conn.execute("UPDATE oauth_grants SET last_used_at=? WHERE id=?", (now, row["id"]))
-        return True
+        h = _sha(token)
+        with self.store.lock:               # lookup, decision and bookkeeping are one step
+            now = self.clock()
+            c = self.store._conn
+            row = c.execute("SELECT id, access_expires, revoked_at, last_used_at, resource FROM oauth_grants"
+                            " WHERE access_hash=?", (h,)).fetchone()
+            if row is None or row["revoked_at"] is not None or now >= row["access_expires"] or row["resource"] != self.mcp_url:
+                return False
+            if now - (row["last_used_at"] or 0.0) > 60:     # at most one small write a minute per grant
+                c.execute("UPDATE oauth_grants SET last_used_at=? WHERE id=?", (now, row["id"]))
+            return True
 
     # -- owner admin (write-token API → hubctl) ----------------------------------------
     def list_grants(self) -> list[dict[str, Any]]:

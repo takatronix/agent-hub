@@ -178,9 +178,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt: str, *args: Any) -> None:
         if os.environ.get("HUB_LOG"):
-            if self.hub.oauth is not None and args and isinstance(args[0], str) \
-                    and re.match(r"\S+ /(mcp|\.well-known)(?![^/?\s])", args[0]):
-                # OAuth がオンの間、外に出ている道（/mcp…・発見用）の query は access log に残さない（state・PKCE・誤って付いたトークン）
+            if self.hub.oauth is not None and args and isinstance(args[0], str):
+                # OAuth がオンの間は、どの道の query も access log に残さない（state・PKCE・誤って query に付いたトークン）
                 args = (re.sub(r"\?\S*", "?…", args[0]),) + args[1:]
             super().log_message(fmt, *args)
 
@@ -294,16 +293,24 @@ class Handler(BaseHTTPRequestHandler):
     # -- OAuth for /mcp (only reachable when Hub.oauth is set) -----------------
     def _oauth_public(self, oa: oauth_mod.OAuth, method: str, path: str, query: dict, n: int) -> None:
         """Discovery, client registration, consent page and token endpoint: no bearer token, small bodies only."""
+        refuse = lambda code: (code, {"Content-Type": "application/json; charset=utf-8"}, b'{"error": "invalid_request"}')  # noqa: E731
         try:
+            raw = b""
             if n > oauth_mod.MAX_BODY:
                 self.close_connection = True    # the body stays unread
-                status, headers, body = 413, {"Content-Type": "application/json; charset=utf-8"}, b'{"error": "invalid_request"}'
+                status, headers, body = refuse(413)
+            elif n < 0 or self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length") or []) > 1 \
+                    or len(raw := self.rfile.read(n) if n > 0 else b"") != n:
+                self.close_connection = True    # framing we do not understand, or a body cut short: act on nothing
+                status, headers, body = refuse(400)
             else:
-                raw = self.rfile.read(n) if n > 0 else b""
                 try:
                     status, headers, body = oa.handle(method, path, query, raw)
                 except Exception as e:  # noqa: BLE001 - never echo internals on the public side
-                    print(f"oauth: 内部エラー {type(e).__name__}", flush=True)
+                    try:
+                        print(f"oauth: 内部エラー {type(e).__name__}", flush=True)
+                    except OSError:
+                        pass
                     status, headers, body = 500, {"Content-Type": "application/json; charset=utf-8"}, b'{"error": "server_error"}'
             self.send_response(status)
             for k, v in headers.items():
