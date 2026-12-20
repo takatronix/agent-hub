@@ -308,6 +308,24 @@ class EveryRouteTest(HubCase):
         self.assertIsNone(w[1]["req_sha256"])
         self.assertEqual(len(self.rows("task.finish")), 1)
         self.assertEqual(flow.summary(self.led, "24h")["totals"]["res_bytes"], len("first"))
+        edge = {(e["src"], e["dst"]): e for e in flow.summary(self.led, "24h")["edges"]}[("runner@stale", "hub")]
+        self.assertEqual((edge["calls"], edge["req_bytes"]), (1, w[1]["req_bytes"]))
+
+    def test_claim_delivered_before_the_creation_event_keeps_the_creator(self):
+        task = self.store.create_task("default", "t", "p", "solo")      # no listener call order is promised:
+        claimed = self.store.claim_next(["solo"], "solo@box")           # replay the two events the wrong way round
+        self.led.flush()
+        force_clear = [self.led._seen.clear(), self.led._origins.clear()]
+        del force_clear
+        tid2 = "task_feedfacefeed"
+        with audit.acting(audit.Ctx(client="runner@box", cred="write-token")):
+            self.led.on_event({"event": "task", "task": {**claimed, "id": tid2}})
+        with audit.acting(audit.Ctx(client="hubctl", cred="write-token")):
+            self.led.on_event({"event": "task", "task": {**task, "id": tid2}})
+        with audit.acting(audit.Ctx(client="runner@box", cred="write-token")):
+            self.led.on_event({"event": "task", "task": {**claimed, "id": tid2, "status": "done", "result": "r"}})
+        got = [(r["kind"], r["src"]) for r in self.rows() if r["task_id"] == tid2]
+        self.assertEqual(got, [("task.claim", "unknown"), ("task.create", "hubctl"), ("task.finish", "hubctl")])
 
     def test_task_claimed_at_once_still_has_its_create_row(self):
         stop = threading.Event()

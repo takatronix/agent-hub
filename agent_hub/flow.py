@@ -244,7 +244,7 @@ def summary(ledger: audit.Ledger, period: str = "24h") -> dict[str, Any]:
             e["failed"] += 1 if r["outcome"] == "failed" else 0
             add_series("by_agent", "hub", r, rq + rs, 1)
             add_series("by_kind", "mcp", r, rq + rs, 1)
-        elif k in ("message.post", "artifact.add"):
+        elif k in ("message.post", "artifact.add", "api.write"):    # api.write: caller -> hub, ignored ones too
             e = edge(r)
             e["calls"] += 1
             e["req_bytes"] += rq

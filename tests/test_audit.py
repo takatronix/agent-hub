@@ -185,6 +185,19 @@ class ChainTest(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):     # what is left is still append-only
             raw(self.path).execute("DELETE FROM flow_ledger WHERE seq=5")
 
+    def test_scheduled_prune_follows_the_setting_as_it_is_now(self):
+        self.led.close()          # start over: the old rows must be the first ones
+        self.path.unlink()
+        self.led = Ledger(self.path)
+        for i in range(3):
+            self.led.append("task.create", src="caller", src_kind="client", dst="agent-0", ts="2020-01-01T00:00:00.000Z")
+        self.led.set_settings({"retention_days": 30})
+        self.led.set_settings({"retention_days": 0})        # switched off before the round gets to pruning
+        self.assertEqual(self.led.prune(), 0)
+        self.led.set_settings({"retention_days": 30})
+        self.assertGreaterEqual(self.led.prune(), 3)
+        self.assertTrue(self.led.verify()["ok"])
+
     def test_prune_never_drops_a_newer_row_behind_an_old_one(self):
         self.led.close()
         self.path.unlink()
@@ -236,6 +249,7 @@ class WriterTest(unittest.TestCase):
                 self.led.append("task.create", src="c", src_kind="client", dst="a", detail={"i": i})
         finally:
             self.led._lock.release()
+        self.assertFalse(self.led.flush())      # says so: a row handed over before it could not be written
         self.assertTrue(self.led.flush())
         res = self.led.verify()
         self.assertEqual((res["ok"], res["rows"], self.led.errors), (True, 10, 1))

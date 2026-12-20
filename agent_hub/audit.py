@@ -301,6 +301,8 @@ class Ledger:
         self._last_verify_at = 0.0
         self._last_prune_day = ""
         self._pending_bytes = 0
+        self._lost = 0                  # rows the writer had to give up on
+        self._cnt = threading.Lock()        # read counters and refusal throttle (never held during ledger I/O)
         self._ev = threading.Lock()         # check-and-reserve of "this run / task already has its row"
         self._q: queue.Queue | None = None
         self._writer: threading.Thread | None = None
@@ -473,6 +475,8 @@ class Ledger:
                                "ORDER BY seq LIMIT 1", (tid,))
             info = {"src": row["src"], "src_kind": row["src_kind"], "verified": row["verified"], "depth": 0, "recipe": ""} \
                 if row else {"src": "unknown", "src_kind": "unknown", "verified": 0, "depth": 0, "recipe": ""}
+            if not row:
+                return info     # not kept: its task.create may simply not have arrived yet (see _on_task)
         self._remember(self._origins, tid, info, 20000)
         return self._origins.get(tid, info)
 
@@ -600,9 +604,14 @@ class Ledger:
             except Exception:  # noqa: BLE001
                 for r in rows:      # one bad row must not take the others with it: write them one by one, in order
                     try:
-                        self._write([r])
+                        try:
+                            self._write([r])
+                        except sqlite3.OperationalError:
+                            time.sleep(0.5)     # a busy or briefly unwritable file: once more before giving up
+                            self._write([r])
                     except Exception as e:  # noqa: BLE001
                         self.errors += 1
+                        self._lost += 1
                         print(f"audit: could not write a {r.get('kind')} row: {type(e).__name__}: {e}", flush=True)
             for item in batch:
                 if isinstance(item, threading.Event):
@@ -613,22 +622,23 @@ class Ledger:
 
     def flush(self, timeout: float = 30.0) -> bool:
         """Wait until every row handed over before this call is in the file (not for rows that arrive later).
-        False = the writer did not get there in time: what is read next may miss the newest rows."""
+        False = the writer did not get there in time, or had to give up on a row: what is read next may miss rows."""
         if self._q is None or self._writer is None or not self._writer.is_alive() \
                 or threading.current_thread() is self._writer:
             return True
-        mark, deadline = threading.Event(), time.time() + timeout
+        mark, deadline, lost = threading.Event(), time.time() + timeout, self._lost
         try:
             self._q.put(mark, timeout=timeout)      # one deadline for getting in line and for being reached
         except queue.Full:
             return False
-        return mark.wait(max(0.0, deadline - time.time()))
+        # also False when a row handed over before this could not be written at all
+        return mark.wait(max(0.0, deadline - time.time())) and self._lost == lost
 
     def shutdown(self) -> None:
         """On a normal exit: write out the read counters and the refusal counts still held in memory."""
         try:
             self.flush_reads()
-            with self._lock:
+            with self._cnt:
                 due = [(k, st[2], st[1]) for k, st in self._throttle.items() if st[1]]
                 for k, _, _ in due:
                     self._throttle[k][1] = 0
@@ -714,6 +724,10 @@ class Ledger:
         if t.get("run_id"):
             info = self._run_info(t["run_id"])
         else:
+            if status == "queued" and t.get("created_at") == t.get("updated_at"):
+                # the creation event is the authority on who created it - also when a runner was quick enough
+                # for its claim to be delivered first (that claim row then says "unknown")
+                self._origins.pop(tid, None)
             info = self._task_origin(t, ctx)
         common = dict(ctx=ctx, src=info["src"], src_kind=info["src_kind"], verified=info["verified"], dst=t["agent"],
                       run_id=t.get("run_id"), task_id=tid, recipe=info.get("recipe") or "", step=t.get("step") or "")
@@ -838,7 +852,7 @@ class Ledger:
             kind = "auth.denied" if status == 401 else "api.rejected"
             key = (kind, ctx.remote, ctx.cred, ctx.method, path_class(ctx.path), status)
             now = time.time()
-            with self._lock:
+            with self._cnt:
                 if key not in self._throttle and len(self._throttle) >= 2000:
                     key = (kind, "(many)", "", "", "/(other)", status)
                 st = self._throttle.setdefault(key, [0.0, 0, ctx])
@@ -904,7 +918,7 @@ class Ledger:
             name, kind, _ = self.identify(ctx)
             key = (name, kind, ctx.cred, ctx.remote, ctx.via)
             pclass = path_class(ctx.path)
-            with self._lock:
+            with self._cnt:
                 if key not in self._reads and len(self._reads) >= 500:
                     key = ("(many)", "unknown", "", "", ctx.via)
                 st = self._reads.setdefault(key, {"n": 0, "bytes": 0, "routes": {}})
@@ -917,7 +931,7 @@ class Ledger:
             self.errors += 1
 
     def flush_reads(self) -> int:
-        with self._lock:
+        with self._cnt:
             reads, self._reads = self._reads, {}
             since, self._reads_since = self._reads_since, time.time()
         for (name, kind, cred, remote, via), st in reads.items():
@@ -931,7 +945,7 @@ class Ledger:
     def tick(self) -> None:
         try:
             now, s = time.time(), self.settings()
-            with self._lock:
+            with self._cnt:
                 due = [(k, st[2], st[1]) for k, st in self._throttle.items() if st[1] and now - st[0] >= 60]
                 for k, _, _ in due:
                     self._throttle[k][0], self._throttle[k][1] = now, 0
@@ -946,7 +960,7 @@ class Ledger:
             day = now_iso()[:10]
             if s["retention_days"] and day != self._last_prune_day:
                 self._last_prune_day = day
-                self.prune(s["retention_days"])
+                self.prune()
         except Exception as e:  # noqa: BLE001
             self.errors += 1
             print(f"audit: tick failed: {type(e).__name__}: {e}", flush=True)
@@ -989,16 +1003,20 @@ class Ledger:
             row = self._conn.execute("SELECT value FROM flow_meta WHERE key='last_verify'").fetchone()
         return loads(row["value"], None) if row else None
 
-    def prune(self, days: int) -> int:
+    def prune(self, days: int | None = None) -> int:
         """Drop rows older than `days` from the start of the chain, leaving an anchor (seq + hash of the last
         dropped row) that the chain continues from. The prune itself is a row."""
-        if days < MIN_RETENTION_DAYS:
-            return 0
         from .store import _iso_plus
-        cutoff = _iso_plus(now_iso(), -days * 86400)
         if not self.flush():
             return 0        # the writer is behind: try again on the next round
         with self._lock:
+            if days is None:
+                # the setting as it is now, read under the lock a settings change also takes: switching
+                # retention off wins over a round that started before
+                days = int(self.settings().get("retention_days") or 0)
+            if days < MIN_RETENTION_DAYS:
+                return 0
+            cutoff = _iso_plus(now_iso(), -days * 86400)
             first = self._conn.execute("SELECT MIN(seq) AS s FROM flow_ledger").fetchone()["s"]
             if first is None:
                 return 0
