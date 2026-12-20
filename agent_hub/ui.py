@@ -107,7 +107,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:12px;padding:3px 0;lis
 .newbtn:hover:not(:disabled){border-color:var(--acc);color:var(--fg);transform:none}
 details.fold>summary{cursor:pointer;list-style:none;color:var(--mut);font-size:13px;padding:6px 0;user-select:none}details.fold>summary::-webkit-details-marker{display:none}details.fold>summary:before{content:"▸ ";color:var(--dim)}details.fold[open]>summary:before{content:"▾ "}
 </style></head><body>
-<header><a class="logo" href="/" onclick="event.preventDefault();go('/')">agent-hub</a><span id="crumb" class="crumb"></span><span class="sp"></span><span id="live" class="live"><b></b>offline</span><span class="theme" id="bell" title="通知オン/オフ">🔔</span><span class="theme" id="theme" title="テーマ切替">☾</span></header>
+<header><a class="logo" href="/" onclick="event.preventDefault();go('/')">agent-hub</a><span id="crumb" class="crumb"></span><span class="sp"></span><a class="nav" href="/flow" onclick="event.preventDefault();go('/flow')">流れ</a><a class="nav" href="/settings" onclick="event.preventDefault();go('/settings')">設定</a><span id="live" class="live"><b></b>offline</span><span class="theme" id="bell" title="通知オン/オフ">🔔</span><span class="theme" id="theme" title="テーマ切替">☾</span></header>
 <main id="app"><div class="card"><div class="skel" style="width:40%"></div><div class="skel"></div><div class="skel" style="width:70%"></div></div></main>
 <div class="toast" id="toast"></div>
 <script>
@@ -122,7 +122,7 @@ let TOKEN=new URLSearchParams(location.search).get('token');try{if(TOKEN)localSt
 if(TOKEN&&!location.search.includes('token='))history.replaceState({},'',location.pathname+Q);
 const go=p=>{history.pushState({},'',p+Q);route()};
 const toast=t=>{const e=$('#toast');e.textContent=t;e.classList.add('show');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('show'),2600)};
-const api=async(p,body)=>{const h={'Content-Type':'application/json'};if(TOKEN)h['Authorization']='Bearer '+TOKEN;const r=await fetch(p,{method:body?'POST':'GET',headers:h,body:body?JSON.stringify(body):undefined});const j=await r.json();if(!r.ok)throw new Error(r.status===401&&body?'このトークンは閲覧専用です。書き込み用トークン（HUB_TOKEN）付きの URL で開き直してください':(j.error||r.status));return j};
+const api=async(p,body)=>{const h={'Content-Type':'application/json','X-Hub-Client':'web-ui'};if(TOKEN)h['Authorization']='Bearer '+TOKEN;const r=await fetch(p,{method:body?'POST':'GET',headers:h,body:body?JSON.stringify(body):undefined});const j=await r.json();if(!r.ok)throw new Error(r.status===401&&body?'このトークンは閲覧専用です。書き込み用トークン（HUB_TOKEN）付きの URL で開き直してください':(j.error||r.status));return j};
 const KIND={claude:['Claude Code','ファイル・コマンド OK'],codex:['Codex CLI','ファイル・コマンド OK'],command:['CLI','ファイル・コマンド OK'],cursor:['Cursor CLI','ファイル・コマンド OK'],kimi:['Kimi CLI','ファイル・コマンド OK'],grok:['Grok Build CLI','ファイル・コマンド OK（sandbox）'],api:['API / ローカル LLM','テキストのみ'],fake:['ダミー','配線テスト用'],hub:['hub','']};
 const CAT_JA={algorithm:'アルゴリズム',robotics:'ロボット/ROS',debugging:'デバッグ',design:'設計',docs:'文書/仕様',math:'数理',data:'データ',web:'Web',infra:'インフラ',other:'その他'};
 const RECIPES=[['team','協力分担','分担を決めて並行作業 → 統合 → 全員レビュー → 仕上げ（チーム開発向け）'],['review_panel','三者評価','全員が同じ課題を独立に解く → 相互採点 → 統合（検証・答え合わせ向け）'],['parallel','並列＋採点','同じ課題を全員に投げて回答を並べ、匿名で相互採点'],['single','単独','1人に1つ頼む']];
@@ -137,7 +137,7 @@ const ACTIVITY={};const RUNACT={};
 let agents=[],es=null;
 function connect(runId,onSync){if(es)es.close();es=new EventSource('/api/stream'+(runId?'?run_id='+runId:'')+(TOKEN?(runId?'&':'?')+'token='+TOKEN:''));es.onopen=()=>{$('#live').className='live on';$('#live').innerHTML='<b></b>live';if(onSync)try{onSync()}catch(e){}};es.onerror=()=>{$('#live').className='live';$('#live').innerHTML='<b></b>reconnecting'};return es}
 function settle(){document.body.classList.remove('settled');clearTimeout(window._settle);window._settle=setTimeout(()=>document.body.classList.add('settled'),900)}
-function route(){settle();const m=location.pathname.match(/^\/runs\/([^/]+)/);if(m)return showRun(m[1]);showHome()}
+function route(){settle();if(window.flowRoute&&window.flowRoute())return;const m=location.pathname.match(/^\/runs\/([^/]+)/);if(m)return showRun(m[1]);showHome()}
 /* markdown (escape first, then format) */
 function md(src){let t=esc(src||'');const blocks=[];t=t.replace(/```([\w+-]*)\n([\s\S]*?)```/g,(m,l,c)=>{blocks.push(`<pre><code>${c.replace(/\n$/,'')}</code></pre>`);return`${blocks.length-1}`});
  t=t.replace(/`([^`\n]+)`/g,(m,c)=>{blocks.push(`<code>${c}</code>`);return`${blocks.length-1}`}).replace(/^#{3,6} (.*)$/gm,'<h3>$1</h3>').replace(/^## (.*)$/gm,'<h2>$1</h2>').replace(/^# (.*)$/gm,'<h1>$1</h1>')

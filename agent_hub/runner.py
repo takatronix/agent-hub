@@ -56,7 +56,8 @@ class AgentWorker(threading.Thread):
             self.default_model = ""
 
     def heartbeat_meta(self) -> dict[str, Any]:
-        meta = {k: v for k, v in self.cfg.items() if k in ("model", "reasoning_effort", "command", "description")}
+        meta = {k: v for k, v in self.cfg.items() if k in ("model", "reasoning_effort", "command", "description",
+                                                      "sandbox", "bypass_sandbox", "permission_mode", "allow_remotes")}
         if not meta.get("model") and self.default_model:
             meta["model"] = self.default_model
             meta["model_source"] = "cli-config"
@@ -135,11 +136,14 @@ class AgentWorker(threading.Thread):
             last_flush = time.time()
 
         cfg = {**self.cfg, "name": self.name_, "task_id": task["id"]}
+        # hub calls made from inside this task (hubctl / hub-mcp) say who and from which task (flow ledger)
+        cfg["env"] = {**(self.cfg.get("env") or {}), "HUB_CLIENT": self.name_, "HUB_PARENT_TASK": task["id"]}
         if task["meta"].get("model"):
             cfg["model"] = task["meta"]["model"]
         if task["meta"].get("resume_session"):
             cfg["resume"] = task["meta"]["resume_session"]
         stop_watch = threading.Event()
+        refused = ""    # why the adapter turned the task down before starting (e.g. allow_remotes)
 
         def watch_cancel() -> None:
             ticks = 0
@@ -165,6 +169,8 @@ class AgentWorker(threading.Thread):
         try:
             for msg in adapter(task["prompt"], workdir, cfg, res):
                 msg.setdefault("ts", now_iso())
+                if isinstance(msg.get("data"), dict) and msg["data"].get("refused"):
+                    refused = str(msg["data"]["refused"])
                 buf.append(msg)
                 if len(buf) >= 20 or time.time() - last_flush >= self.flush_interval:
                     flush()
@@ -176,6 +182,8 @@ class AgentWorker(threading.Thread):
             return
         meta = {"exit_code": res.exit_code, "session_id": res.session_id, "usage": res.usage,
                 "duration_s": round(time.time() - started, 1), "host": self.host, "kind": self.kind}
+        if refused:
+            meta["refused"] = refused
         if res.exit_code not in (0, None) and not res.final:
             self._finish(task["id"], "failed", error=res.error or f"exit code {res.exit_code}", meta=meta)
         elif not res.final:
@@ -214,7 +222,7 @@ def main(argv: list[str] | None = None) -> None:
         cfg["agents"].append({"name": name, "kind": kind or "claude"})
     if not cfg["agents"]:
         ap.error("no agents configured (runner.json 'agents' or --agent NAME=KIND)")
-    client = HubClient(cfg["hub"], cfg.get("token"))
+    client = HubClient(cfg["hub"], cfg.get("token"), headers={"X-Hub-Client": f"runner@{cfg['host']}"})
     client.get("/api/health")
     workers = [AgentWorker(client, cfg["host"], a, float(cfg.get("flush_interval", 1.0)), cfg.get("workdir_root")) for a in cfg["agents"]]
     log(f"runner on {cfg['host']} -> {cfg['hub']} agents={[w.name_ for w in workers]}")

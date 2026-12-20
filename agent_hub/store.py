@@ -421,6 +421,12 @@ class Store:
         args.append(limit)
         return [self._msg(r) for r in self._conn.execute(q, args).fetchall()]
 
+    def message_stats(self, task_id: str) -> tuple[int, int]:
+        """(count, bytes) of a task's transcript — sizes only, for the flow ledger."""
+        row = self._conn.execute("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(content AS BLOB))),0) AS b "
+                                 "FROM messages WHERE task_id=?", (task_id,)).fetchone()
+        return int(row["n"]), int(row["b"])
+
     def _msg(self, row: sqlite3.Row) -> dict[str, Any]:
         m = dict(row)
         m["data"] = loads(m["data"], {})
