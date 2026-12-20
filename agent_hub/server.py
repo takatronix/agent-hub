@@ -17,12 +17,12 @@ from urllib.parse import parse_qs, urlsplit
 from .recipes import Orchestrator
 from . import league
 from . import mcp_server
-from . import audit
 from .notify import Notifier
 from .client import HubClient
 from .store import Store
 from .util import load_dotenv, now_iso
 from . import ui
+from . import audit
 
 
 class ApiError(Exception):

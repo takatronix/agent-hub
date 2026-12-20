@@ -93,6 +93,28 @@ claude mcp add --scope user agent-hub \
 - **ミッション詳細** — フェーズ表示と 3 つの見方: **結論だけ** / **エージェント別（全過程）**（solve / review / synthesize を横並び、ツール呼び出しは折りたたみ）/ **時系列**。SSE でライブ更新。上部に参加者・カテゴリ・レビュー平均・AI 稼働時間・API 実費／Claude 推定額。完了後は**続きを頼む**で追加依頼（対応エージェントは会話を覚えたまま再開）。
 - 右上の **🔔** で完了時のブラウザ通知、**☾** でテーマ切替。スマホ通知（ntfy）は [docs/setup.md](docs/setup.md#2-env-リファレンス全キー) の `HUB_NTFY_URL`。
 
+## 流れの台帳（誰から誰へ・どれだけ）
+
+ハブを通る物（ミッション・エージェントへの依頼と結果・MCP の呼び出し・鍵違いや断った呼び出し・読み出し）を、
+**誰から・誰へ・何を・何バイト／何トークン・どうなったか**で 1 行ずつ残す。Web UI の右上「流れ」（`/flow`）で見られる。
+
+- 誰から誰への図（線の太さ = データ量）、相手ごとの表、時間ごとの量、1 件ずつの一覧。期間は 1 時間・24 時間・7 日・30 日
+- 本文は入れない（大きさと SHA-256 だけ）。追記だけで、1 行ごとに前の行のハッシュを入れた鎖になっている。
+  `bin/hub-audit verify` で書き換え・抜け・並べ替えが分かる。行を変える・消す API や MCP の道具は無い
+- 「気になる動き」（エージェントの連鎖・連打・桁違いの大きさ・夜中の呼び出し）に印を付ける。**止めはしない**
+- 「設定」（`/settings`）で記録の on/off・印のしきい値を変えられる（Web UI からだけ。変えた事も台帳に残る）
+- 同じ数字は `GET /api/audit/summary` / `entries` で JSON でも取れる
+
+```bash
+bin/hub-audit verify                               # 鎖を確かめる（切れていれば終了コード 1）
+bin/hub-audit backfill                             # 台帳を入れる前の run / task を「後から作った」行として作り直す
+bin/hubctl audit summary --period 7d               # 誰から誰へ・どれだけ
+PYTHONPATH=. python3 examples/flow_demo.py 8799    # 偽のデータで画面を見る → http://127.0.0.1:8799/flow
+```
+
+「誰から」は今は相手の名乗り（鍵が客ごとに分かれていない）で、同じマシンでファイルを書ける者は鎖を作り直せる。
+何が残り、何が確かめられ、どこが限界かは [docs/audit.md](docs/audit.md)。
+
 ## CLI
 
 ```bash
@@ -136,6 +158,7 @@ GET  /api/stream?run_id=                           ← SSE (run / task / message
 | [docs/recipes.md](docs/recipes.md) | single / parallel / review_panel / team のフェーズ遷移・spec・失敗条件、auto_angles、リーグ（採点・leaderboard・recommend） |
 | [docs/api.md](docs/api.md) | HTTP 全ルートの表と実レスポンス例、認証、SSE イベント |
 | [docs/mcp-and-cli.md](docs/mcp-and-cli.md) | MCP 全 12 ツールの引数／返り値、`hubctl` 全サブコマンド |
+| [docs/audit.md](docs/audit.md) | 流れの台帳: 何が残るか、鎖と検証、限界ともう一段の守り、気になる動きの印、`/api/audit` の JSON の形、過去分の作り直し |
 | [docs/development.md](docs/development.md) | コードマップ、処理の流れ、テスト、拡張手順、規約 |
 
 ## テスト
