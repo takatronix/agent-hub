@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import atexit
 import json
+import queue
 import re
 import sqlite3
 import threading
@@ -261,7 +263,9 @@ def request_ctx(hub: Any, handler: Any, method: str, path: str, query: dict, aut
 # the ledger
 # ---------------------------------------------------------------------------------------------------
 class Ledger:
-    def __init__(self, path: str | Path, store: Any = None):
+    def __init__(self, path: str | Path, store: Any = None, background: bool = False):
+        """background=True (the hub): rows are handed to one writer thread, so a request never waits for the
+        ledger's lock or disk. Readers call flush() first, so they always see everything handed over."""
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -284,6 +288,13 @@ class Ledger:
         self._reads_since = time.time()
         self._last_verify_at = 0.0
         self._last_prune_day = ""
+        self._q: queue.Queue | None = None
+        self._writer: threading.Thread | None = None
+        if background:
+            self._q = queue.Queue(maxsize=200_000)
+            self._writer = threading.Thread(target=self._drain, daemon=True, name="flow-ledger")
+            self._writer.start()
+            atexit.register(self.flush)
         if store is not None:
             self.attach(store)
 
@@ -382,6 +393,7 @@ class Ledger:
         info = self._runs.get(run_id)
         if info:
             return info
+        self.flush()
         with self._lock:
             row = self._conn.execute("SELECT src,src_kind,verified,recipe,detail FROM flow_ledger "
                                      "WHERE run_id=? AND kind='run.start' ORDER BY seq LIMIT 1", (run_id,)).fetchone()
@@ -428,14 +440,17 @@ class Ledger:
                recipe: str = "", step: str = "", outcome: str = "", req: Any = None, res: Any = None,
                req_tokens: int | None = None, res_tokens: int | None = None, cost_usd: float | None = None,
                duration_ms: int | None = None, detail: dict[str, Any] | None = None, via: str | None = None,
-               ts: str | None = None) -> dict[str, Any] | None:
+               ts: str | None = None, direct: bool = False) -> dict[str, Any] | None:
         """Write one row. `req` / `res` are bodies (measured and dropped) or ready (bytes, sha256) pairs.
         Never raises: a ledger problem must not break the hub (it is counted in `errors` instead)."""
         try:
             if kind not in ALWAYS and not self.settings().get("recording", True):
                 return None
-            rb, rs = req if isinstance(req, tuple) else measure(req)
-            sb, ss = res if isinstance(res, tuple) else measure(res)
+            # bodies are measured (size + SHA-256) by the writer thread: hashing a large body releases the GIL,
+            # and with many request threads that turns into a queue of its own
+            defer = self._q is not None and not direct
+            rb, rs = req if isinstance(req, tuple) else ((None, None) if defer else measure(req))
+            sb, ss = res if isinstance(res, tuple) else ((None, None) if defer else measure(res))
             det = {k: v for k, v in (detail or {}).items() if v not in (None, "", [], {})}
             if ctx is not None and ctx.fwd:
                 det.setdefault("fwd", ctx.fwd)
@@ -446,8 +461,23 @@ class Ledger:
                    "step": step or "", "outcome": outcome, "req_bytes": rb, "req_tokens": req_tokens, "req_sha256": rs,
                    "res_bytes": sb, "res_tokens": res_tokens, "res_sha256": ss, "cost_usd": cost_usd,
                    "duration_ms": duration_ms, "detail": dumps(det)}
-            with self._lock:
-                head = self._db_head()
+            if defer:
+                row["_bodies"] = (None if isinstance(req, tuple) else req, None if isinstance(res, tuple) else res)
+                self._q.put_nowait(row)     # queue.Full (writer stuck for a very long time) is counted below
+            else:
+                self._write([row])
+            return row
+        except Exception as e:  # noqa: BLE001
+            self.errors += 1
+            print(f"audit: could not write a {kind} row: {type(e).__name__}: {e}", flush=True)
+            return None
+
+    def _write(self, rows: list[dict[str, Any]]) -> None:
+        """Chain and insert rows in one transaction (the only place rows are written)."""
+        with self._lock:
+            head = self._db_head()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
                 if self._head is not None and head != self._head:
                     # the stored head is not the row this process wrote last: someone else touched the file
                     self.alarms += 1
@@ -457,12 +487,50 @@ class Ledger:
                              "detail": dumps({"expected_seq": self._head[0], "expected_hash": self._head[1][:16],
                                               "found_seq": head[0], "found_hash": head[1][:16]})}
                     head = self._insert(head, alarm)
-                self._head = self._insert(head, row)
-            return row
-        except Exception as e:  # noqa: BLE001
-            self.errors += 1
-            print(f"audit: could not write a {kind} row: {type(e).__name__}: {e}", flush=True)
-            return None
+                for row in rows:
+                    head = self._insert(head, row)
+                self._conn.execute("COMMIT")
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            self._head = head
+
+    def _drain(self) -> None:
+        q = self._q
+        while True:
+            batch = [q.get()]
+            try:
+                while len(batch) < 500:
+                    batch.append(q.get_nowait())
+            except queue.Empty:
+                pass
+            rows = [r for r in batch if r is not None]
+            try:
+                for r in rows:
+                    req, res = r.pop("_bodies", (None, None))
+                    if req is not None:
+                        r["req_bytes"], r["req_sha256"] = measure(req)
+                    if res is not None:
+                        r["res_bytes"], r["res_sha256"] = measure(res)
+                if rows:
+                    self._write(rows)
+            except Exception as e:  # noqa: BLE001
+                self.errors += len(rows)
+                print(f"audit: could not write {len(rows)} rows: {type(e).__name__}: {e}", flush=True)
+            finally:
+                for _ in batch:
+                    q.task_done()
+            if any(r is None for r in batch):
+                return
+
+    def flush(self) -> None:
+        """Wait until every row handed over so far is in the file."""
+        if self._q is not None and self._writer is not None and self._writer.is_alive() \
+                and threading.current_thread() is not self._writer:
+            self._q.join()
 
     # -- store events -----------------------------------------------------------------------------
     def on_event(self, event: dict[str, Any]) -> None:
@@ -510,6 +578,7 @@ class Ledger:
         info = self._run_info(rid, run)
         if info.get("finished"):
             return
+        self.flush()
         with self._lock:
             if self._conn.execute("SELECT 1 FROM flow_ledger WHERE run_id=? AND kind='run.finish' LIMIT 1", (rid,)).fetchone():
                 info["finished"] = True
@@ -754,11 +823,13 @@ class Ledger:
 
     # -- reading ----------------------------------------------------------------------------------
     def reader(self) -> sqlite3.Connection:
+        self.flush()
         conn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=10)
         conn.row_factory = sqlite3.Row
         return conn
 
     def head(self) -> dict[str, Any]:
+        self.flush()
         with self._lock:
             seq, h = self._db_head()
             row = self._conn.execute("SELECT COUNT(*) AS n, MIN(seq) AS first, MAX(ts) AS ts FROM flow_ledger").fetchone()
@@ -767,6 +838,7 @@ class Ledger:
     def verify(self, witness: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         """Walk the chain. Finds a changed row, a missing row and a moved row; with `witness` (heads saved
         elsewhere earlier: [{seq, hash}]) also a rebuilt chain or a cut-off tail."""
+        self.flush()
         t0 = time.time()
         res = verify_file(self.path, witness)
         res["ms"] = int((time.time() - t0) * 1000)
@@ -792,6 +864,7 @@ class Ledger:
             return 0
         from .store import _iso_plus
         cutoff = _iso_plus(now_iso(), -days * 86400)
+        self.flush()
         with self._lock:
             row = self._conn.execute("SELECT seq,hash,ts FROM flow_ledger WHERE ts < ? ORDER BY seq DESC LIMIT 1", (cutoff,)).fetchone()
             if not row:
@@ -799,7 +872,7 @@ class Ledger:
             first = self._conn.execute("SELECT MIN(seq) AS s FROM flow_ledger").fetchone()["s"]
             n = row["seq"] - first + 1
             self.append("audit.prune", src="hub", src_kind="hub", verified=True, dst="hub", outcome="ok",
-                        detail={"rows": n, "through_seq": row["seq"], "through_hash": row["hash"], "older_than_days": days})
+                        detail={"rows": n, "through_seq": row["seq"], "through_hash": row["hash"], "older_than_days": days}, direct=True)
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 for k, v in (("anchor", dumps({"seq": row["seq"], "hash": row["hash"], "ts": row["ts"], "at": now_iso()})),
@@ -813,6 +886,10 @@ class Ledger:
             return n
 
     def close(self) -> None:
+        if self._q is not None and self._writer is not None and self._writer.is_alive():
+            self._q.put(None)
+            self._writer.join(timeout=10)
+        self._q = None
         with self._lock:
             self._conn.close()
 

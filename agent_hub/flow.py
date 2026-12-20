@@ -296,14 +296,14 @@ def permissions(hub: Any) -> dict[str, Any]:
     """What each key may do and how each agent is fenced in, as far as the hub knows. Never a key's value."""
     oauth = getattr(hub, "oauth", None)
     keys = [
-        {"name": "HUB_TOKEN", "set": bool(hub.token), "reach": "everything (read, write, /mcp)",
-         "shared_by": "runners, hubctl, hub-mcp (stdio), the web UI"},
-        {"name": "HUB_READ_TOKEN", "set": bool(hub.read_token), "reach": "GET only", "shared_by": "browsers that only look"},
-        {"name": "HUB_MCP_TOKEN", "set": bool(getattr(hub, "mcp_token", None)), "reach": "POST /mcp only",
-         "shared_by": "every remote MCP client"},
-        {"name": "HUB_ADMIN_TOKEN", "set": bool(hub.admin_token), "reach": "changing the ledger settings (with HUB_TOKEN)",
-         "shared_by": "the owner"},
-        {"name": "OAuth (/mcp)", "set": oauth is not None, "reach": "POST /mcp only", "shared_by": "one grant per client"},
+        {"name": "HUB_TOKEN", "set": bool(hub.token), "reach": "全部（読む・書く・/mcp）",
+         "shared_by": "ランナー・hubctl・hub-mcp（stdio）・Web UI で共用"},
+        {"name": "HUB_READ_TOKEN", "set": bool(hub.read_token), "reach": "読むだけ（GET）", "shared_by": "見るだけのブラウザー"},
+        {"name": "HUB_MCP_TOKEN", "set": bool(getattr(hub, "mcp_token", None)), "reach": "POST /mcp だけ",
+         "shared_by": "遠くの MCP の客すべてで共用"},
+        {"name": "HUB_ADMIN_TOKEN", "set": bool(hub.admin_token), "reach": "記録と印の設定を変える時（HUB_TOKEN に加えて）",
+         "shared_by": "オーナーだけ"},
+        {"name": "OAuth (/mcp)", "set": oauth is not None, "reach": "POST /mcp だけ", "shared_by": "客ごとに 1 つ"},
     ]
     agents = []
     for a in hub.store.list_agents():
@@ -318,7 +318,7 @@ def permissions(hub: Any) -> dict[str, Any]:
             "allow_remotes": [str(x)[:120] for x in (m.get("allow_remotes") or [])][:20],
         })
     return {"open": hub.token is None, "keys": keys, "agents": agents,
-            "who_can_call_whom": "anyone holding HUB_TOKEN can send a task to any agent; there is no per-agent allow list on the hub"}
+            "per_agent_allow_list": False}   # the hub has none: whoever holds HUB_TOKEN can send a task to any agent
 
 
 # ---------------------------------------------------------------------------------------------------

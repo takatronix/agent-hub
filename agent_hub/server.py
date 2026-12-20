@@ -53,7 +53,7 @@ class Hub:
         # flow ledger (who -> whom, how much): its own file next to the hub DB. See audit.py / docs/audit.md
         self.internal_secret = secrets.token_hex(16)    # marks the hub's own calls to itself (MCP over HTTP)
         self.admin_token = os.environ.get("HUB_ADMIN_TOKEN") or None   # if set, needed to change ledger settings
-        self.ledger = audit.Ledger(store.db_path.parent / "audit.sqlite3", store)
+        self.ledger = audit.Ledger(store.db_path.parent / "audit.sqlite3", store, background=True)
         if reaper:
             threading.Thread(target=self._reaper, daemon=True, name="reaper").start()
         if scheduler:

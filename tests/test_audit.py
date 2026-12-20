@@ -1,0 +1,277 @@
+"""Flow ledger core: the hash chain, what verify() finds, append-only, settings, no bodies. Fake data only."""
+import sqlite3
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from agent_hub import audit
+from agent_hub.audit import Ledger, verify_file
+
+
+def raw(path):
+    c = sqlite3.connect(str(path), isolation_level=None)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def force(path, sql, args=()):
+    """What someone with write access to the file could do: drop the guards, then edit."""
+    c = raw(path)
+    c.execute("DROP TRIGGER IF EXISTS flow_no_update")
+    c.execute("DROP TRIGGER IF EXISTS flow_no_delete")
+    c.execute(sql, args)
+    c.close()
+
+
+class ChainTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "audit.sqlite3"
+        self.led = Ledger(self.path)
+        for i in range(6):
+            self.led.append("task.create", src="caller", src_kind="client", dst=f"agent-{i % 2}", task_id=f"task_{i:012x}",
+                            outcome="queued", req=f"request body number {i}")
+
+    def tearDown(self):
+        self.led.close()
+        self.tmp.cleanup()
+
+    def test_chain_is_unbroken_and_linked(self):
+        res = self.led.verify()
+        self.assertTrue(res["ok"])
+        self.assertEqual((res["rows"], res["first_seq"], res["last_seq"]), (6, 1, 6))
+        rows = raw(self.path).execute("SELECT seq,prev_hash,hash FROM flow_ledger ORDER BY seq").fetchall()
+        self.assertEqual(rows[0]["prev_hash"], audit.GENESIS)
+        for a, b in zip(rows, rows[1:]):
+            self.assertEqual(b["prev_hash"], a["hash"])
+        self.assertEqual(self.led.last_verify()["rows"], 6)
+
+    def test_sql_update_and_delete_are_refused(self):
+        c = raw(self.path)
+        with self.assertRaises(sqlite3.IntegrityError):
+            c.execute("UPDATE flow_ledger SET src='someone-else' WHERE seq=2")
+        with self.assertRaises(sqlite3.IntegrityError):
+            c.execute("DELETE FROM flow_ledger WHERE seq=2")
+        with self.assertRaises(sqlite3.IntegrityError):
+            c.execute("DELETE FROM flow_ledger")
+        self.assertTrue(self.led.verify()["ok"])
+
+    def test_verify_finds_a_changed_row(self):
+        force(self.path, "UPDATE flow_ledger SET req_bytes=1 WHERE seq=3")
+        res = verify_file(self.path)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["broken_at"], 3)
+        self.assertIn("changed", res["reason"])
+
+    def test_verify_finds_a_changed_row_even_with_its_hash_recomputed(self):
+        c = raw(self.path)
+        row = dict(c.execute(f"SELECT {','.join(audit.FIELDS)},prev_hash FROM flow_ledger WHERE seq=3").fetchone())
+        row["src"] = "innocent"
+        force(self.path, "UPDATE flow_ledger SET src='innocent', hash=? WHERE seq=3", (audit.row_hash(row["prev_hash"], row),))
+        res = verify_file(self.path)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["broken_at"], 4)      # the next row no longer links to it
+
+    def test_verify_finds_a_removed_row(self):
+        force(self.path, "DELETE FROM flow_ledger WHERE seq=4")
+        res = verify_file(self.path)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["broken_at"], 5)
+        self.assertIn("missing", res["reason"])
+
+    def test_verify_finds_a_removed_first_row(self):
+        force(self.path, "DELETE FROM flow_ledger WHERE seq=1")
+        res = verify_file(self.path)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["broken_at"], 2)
+
+    def test_verify_finds_reordered_rows(self):
+        c = raw(self.path)
+        c.execute("DROP TRIGGER flow_no_update")
+        c.execute("UPDATE flow_ledger SET seq=100 WHERE seq=2")
+        c.execute("UPDATE flow_ledger SET seq=2 WHERE seq=3")
+        c.execute("UPDATE flow_ledger SET seq=3 WHERE seq=100")
+        c.close()
+        res = verify_file(self.path)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["broken_at"], 2)
+
+    def test_cut_off_tail_needs_a_witness(self):
+        head = self.led.head()
+        self.assertEqual(head["seq"], 6)
+        force(self.path, "DELETE FROM flow_ledger WHERE seq>=5")
+        self.assertTrue(verify_file(self.path)["ok"])       # the chain alone cannot see a missing end
+        res = verify_file(self.path, [{"seq": head["seq"], "hash": head["hash"]}])
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["witness"]["mismatch"], [6])
+
+    def test_rebuilt_chain_needs_a_witness(self):
+        head = self.led.head()
+        c = raw(self.path)
+        c.execute("DROP TRIGGER flow_no_update")
+        prev = audit.GENESIS
+        for r in c.execute(f"SELECT {','.join(audit.FIELDS)} FROM flow_ledger ORDER BY seq").fetchall():
+            row = dict(r)
+            if row["seq"] == 2:
+                row["dst"] = "somewhere-else"
+            h = audit.row_hash(prev, row)
+            c.execute("UPDATE flow_ledger SET dst=?, prev_hash=?, hash=? WHERE seq=?", (row["dst"], prev, h, row["seq"]))
+            prev = h
+        c.close()
+        self.assertTrue(verify_file(self.path)["ok"])       # a full rebuild is self-consistent...
+        res = verify_file(self.path, [{"seq": head["seq"], "hash": head["hash"]}])
+        self.assertFalse(res["ok"])                         # ...but not the chain the witness saw
+        self.assertTrue(verify_file(self.path, [{"seq": 0, "hash": audit.GENESIS}])["ok"])
+
+    def test_witness_that_matches_passes(self):
+        mid = raw(self.path).execute("SELECT seq,hash FROM flow_ledger WHERE seq=3").fetchone()
+        res = self.led.verify([{"seq": 3, "hash": mid["hash"]}, self.led.head()])
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["witness"], {"checked": 2, "mismatch": []})
+
+    def test_running_hub_notices_a_tail_changed_behind_its_back(self):
+        force(self.path, "DELETE FROM flow_ledger WHERE seq=6")
+        self.led.append("task.create", src="caller", src_kind="client", dst="agent-0", outcome="queued")
+        kinds = [r["kind"] for r in raw(self.path).execute("SELECT kind FROM flow_ledger ORDER BY seq").fetchall()]
+        self.assertEqual(kinds[-2:], ["audit.alarm", "task.create"])
+        self.assertEqual(self.led.alarms, 1)
+        self.assertTrue(verify_file(self.path)["ok"])
+
+    def test_bodies_are_not_stored_only_size_and_hash(self):
+        secret = "PROMPT-BODY-zx81-" * 20
+        self.led.append("task.create", src="caller", src_kind="client", dst="agent-0", req=secret, res=secret + "RESULT")
+        row = raw(self.path).execute("SELECT * FROM flow_ledger ORDER BY seq DESC LIMIT 1").fetchone()
+        self.assertEqual(row["req_bytes"], len(secret))
+        self.assertEqual(len(row["req_sha256"]), 64)
+        self.assertEqual(row["res_bytes"], len(secret) + 6)
+        self.led.close()
+        blob = b"".join(p.read_bytes() for p in Path(self.tmp.name).iterdir())
+        self.assertNotIn(b"PROMPT-BODY-zx81", blob)
+        self.led = Ledger(self.path)
+
+    def test_reopen_continues_the_chain(self):
+        self.led.close()
+        self.led = Ledger(self.path)
+        self.led.append("task.create", src="caller", src_kind="client", dst="agent-1", outcome="queued")
+        res = self.led.verify()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["rows"], 7)
+        self.assertEqual(self.led.alarms, 0)
+
+    def test_prune_leaves_an_anchor_and_a_row(self):
+        self.led.close()          # start over with three old rows and three new ones
+        self.path.unlink()
+        self.led = Ledger(self.path)
+        for i in range(3):
+            self.led.append("task.create", src="caller", src_kind="client", dst="agent-0", ts="2020-01-01T00:00:00.000Z")
+        for i in range(3):
+            self.led.append("task.create", src="caller", src_kind="client", dst="agent-0")
+        self.assertEqual(self.led.prune(10), 0)             # below the floor: nothing happens
+        self.assertEqual(self.led.prune(30), 3)
+        res = self.led.verify()
+        self.assertTrue(res["ok"])
+        self.assertEqual((res["anchor_seq"], res["first_seq"], res["rows"]), (3, 4, 4))
+        kinds = [r["kind"] for r in raw(self.path).execute("SELECT kind FROM flow_ledger ORDER BY seq").fetchall()]
+        self.assertEqual(kinds[-1], "audit.prune")
+        with self.assertRaises(sqlite3.IntegrityError):     # what is left is still append-only
+            raw(self.path).execute("DELETE FROM flow_ledger WHERE seq=5")
+
+    def test_append_never_raises(self):
+        self.led._conn.close()
+        self.assertIsNone(self.led.append("task.create", src="x", src_kind="client", dst="y"))
+        self.assertEqual(self.led.errors, 1)
+        self.led = Ledger(self.path)
+
+
+class SettingsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "audit.sqlite3"
+        self.led = Ledger(self.path)
+
+    def tearDown(self):
+        self.led.close()
+        self.tmp.cleanup()
+
+    def kinds(self):
+        return [(r["kind"], r["outcome"]) for r in raw(self.path).execute("SELECT kind,outcome FROM flow_ledger ORDER BY seq").fetchall()]
+
+    def test_defaults_and_validation(self):
+        self.assertEqual(self.led.settings(), audit.DEFAULTS)
+        for bad in ({"nope": 1}, {"recording": 1}, {"flag_burst_count": "9"}, {"flag_burst_count": 1}, {"flag_night_end": 25},
+                    {"retention_days": 5}, {"flag_chain_depth": True}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                self.led.set_settings(bad)
+        self.assertEqual(self.kinds(), [])
+
+    def test_change_is_recorded_and_survives_reopen(self):
+        self.led.set_settings({"flag_burst_count": 7, "flag_chain_depth": audit.DEFAULTS["flag_chain_depth"]})
+        self.assertEqual(self.kinds(), [("settings.change", "ok")])     # the unchanged key makes no row
+        row = raw(self.path).execute("SELECT detail FROM flow_ledger").fetchone()
+        self.assertIn('"key":"flag_burst_count"', row["detail"])
+        self.assertIn('"new":7', row["detail"])
+        self.led.close()
+        self.led = Ledger(self.path)
+        self.assertEqual(self.led.settings()["flag_burst_count"], 7)
+
+    def test_recording_off_keeps_the_switch_and_refusals(self):
+        self.led.set_settings({"recording": False})
+        self.assertIsNone(self.led.append("task.create", src="a", src_kind="client", dst="b"))
+        self.assertIsNotNone(self.led.append("auth.denied", src="unknown", src_kind="unknown", dst="hub", outcome="refused"))
+        self.led.set_settings({"recording": True})
+        self.assertIsNotNone(self.led.append("task.create", src="a", src_kind="client", dst="b"))
+        self.assertEqual([k for k, _ in self.kinds()], ["settings.change", "auth.denied", "settings.change", "task.create"])
+        self.assertTrue(self.led.verify()["ok"])
+
+
+class HelpersTest(unittest.TestCase):
+    def test_path_class_hides_ids_and_strangers_text(self):
+        self.assertEqual(audit.path_class("/api/runs/run_0123456789ab/cancel"), "/api/runs/{id}/cancel")
+        self.assertEqual(audit.path_class("/api/agents/some agent<script>/delete"), "/api/agents/{id}/delete")
+        self.assertEqual(audit.path_class("/api/<img src=x onerror=alert(1)>"), "/(other)")
+        self.assertEqual(audit.path_class("/wp-login.php"), "/(other)")
+        self.assertEqual(audit.path_class("/api/tasks/claim"), "/api/tasks/claim")
+        self.assertEqual(audit.path_class("/mcp"), "/mcp")
+
+    def test_clean_strips_markup(self):
+        self.assertEqual(audit.clean('<img src=x onerror="alert(1)">'), "img srcx onerroralert1")
+        self.assertEqual(len(audit.clean("a" * 500)), 64)
+        self.assertEqual(audit.clean("claude-a@host.local"), "claude-a@host.local")
+
+    def test_usage_numbers_across_adapters(self):
+        self.assertEqual(audit.usage_numbers({"total_cost_usd": 0.5, "usage": {"input_tokens": 10, "cache_read_input_tokens": 90,
+                                                                              "cache_creation_input_tokens": 5, "output_tokens": 7}}),
+                         (105, 7, 0.5))
+        self.assertEqual(audit.usage_numbers({"input_tokens": 100, "cached_input_tokens": 80, "output_tokens": 9}), (100, 9, None))
+        self.assertEqual(audit.usage_numbers({"prompt_tokens": 3, "completion_tokens": 4, "total_cost_usd": 0.001}), (3, 4, 0.001))
+        self.assertEqual(audit.usage_numbers(None), (None, None, None))
+        self.assertEqual(audit.usage_numbers({"usage": "junk", "input_tokens": True}), (None, None, None))
+
+    def test_classify_name(self):
+        agents = {"claude-a": ("claude", "box")}
+        self.assertEqual(audit.classify_name("web", agents)[:2], ("web-ui", "human-ui"))
+        self.assertEqual(audit.classify_name("claude-a", agents)[:2], ("claude-a", "agent"))
+        self.assertEqual(audit.classify_name("hubctl", agents)[1], "cli")
+        self.assertEqual(audit.classify_name("", agents)[:2], ("unknown", "unknown"))
+        self.assertEqual(audit.classify_name("some-script", agents)[1], "client")
+
+
+class CostTest(unittest.TestCase):
+    """Writing a row must stay cheap: it happens on the request path."""
+
+    def test_append_is_fast(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            led = Ledger(Path(tmp) / "audit.sqlite3")
+            body = "x" * 12000
+            t0 = time.perf_counter()
+            for i in range(500):
+                led.append("task.create", src="caller", src_kind="client", dst="agent", req=body, detail={"i": i})
+            per = (time.perf_counter() - t0) / 500
+            self.assertTrue(led.verify()["ok"])
+            led.close()
+        self.assertLess(per, 0.005, f"{per * 1000:.2f} ms per row")
+
+
+if __name__ == "__main__":
+    unittest.main()
