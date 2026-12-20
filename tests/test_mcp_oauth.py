@@ -195,7 +195,8 @@ class OAuthBadUrlTest(_Base):
                     "https://hub.example/mcp?x=1", "ftp://hub.example/mcp", "http://hub.example/mcp",
                     "https://hub.example:99999/mcp", "https://hub.example:abc/mcp", "https://hub exa.mple/mcp",
                     "https://@hub.example/mcp", "https://hub.example/mcp#x", "https://hub_x!.example/mcp",
-                    "https://hub..example/mcp", "https://-hub.example/mcp", "https://hub.example./mcp"):
+                    "https://hub..example/mcp", "https://-hub.example/mcp", "https://hub.example./mcp",
+                    "https://\u212a.example/mcp", "https://ハブ.example/mcp"):
             with self.assertRaises(ValueError, msg=bad):
                 oauth.normalize_mcp_url(bad)
 
@@ -629,7 +630,8 @@ class OAuthFlowTest(_Base):
             self.assertNotIn(secret, logged)
         # framing the hub does not understand gets a plain 400 and nothing is acted on
         form = urlencode({"grant_type": "refresh_token", "refresh_token": tok["refresh_token"]}).encode()
-        for headers in ({"Content-Length": "abc"}, {"Content-Length": "-5"}, {"Transfer-Encoding": "chunked"}):
+        for headers in ({"Content-Length": "abc"}, {"Content-Length": "-5"}, {"Transfer-Encoding": "chunked"},
+                        {"Content-Length": "1_0"}, {"Content-Length": "+%d" % len(form)}, {"Transfer-Encoding": ""}):
             r, out = self.http("POST", "/mcp/oauth/token", form, headers=headers)
             self.assertEqual(r.status, 400, headers)
         import socket

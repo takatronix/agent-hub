@@ -124,8 +124,8 @@ def _loggable_uri(uri: Any) -> str:
 def normalize_mcp_url(value: str | None) -> str:
     """The externally visible URL of the MCP endpoint, e.g. https://<host>/mcp. Raises ValueError when unusable."""
     text = (value or "").strip()
-    if any(ch.isspace() or not ch.isprintable() for ch in text) or "\\" in text:
-        raise ValueError("空白や制御文字の無い URL にする")
+    if not text.isascii() or any(ch.isspace() or not ch.isprintable() for ch in text) or "\\" in text:
+        raise ValueError("英数字だけ（空白・制御文字なし）の URL にする")
     u = urlsplit(text)
     try:
         u.port      # raises on a port that is not a number in range

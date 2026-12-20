@@ -299,7 +299,8 @@ class Handler(BaseHTTPRequestHandler):
             if n > oauth_mod.MAX_BODY:
                 self.close_connection = True    # the body stays unread
                 status, headers, body = refuse(413)
-            elif n < 0 or self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length") or []) > 1 \
+            elif self.headers.get("Transfer-Encoding") is not None or len(lengths := self.headers.get_all("Content-Length") or []) > 1 \
+                    or any(not re.fullmatch(r"[0-9]+", v.strip()) for v in lengths) \
                     or len(raw := self.rfile.read(n) if n > 0 else b"") != n:
                 self.close_connection = True    # framing we do not understand, or a body cut short: act on nothing
                 status, headers, body = refuse(400)
