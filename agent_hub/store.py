@@ -291,7 +291,7 @@ class Store:
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (tid, run_id, project, step, title, prompt, agent, workdir, "queued", dumps(meta or {}), ts, ts),
             )
-        task = self.get_task(tid)
+            task = self.get_task(tid)   # inside the lock: a runner must not claim it before this snapshot
         self.emit("task", {"task": task})
         return task
 

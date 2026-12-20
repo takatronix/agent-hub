@@ -274,6 +274,65 @@ class EveryRouteTest(HubCase):
         self.assertEqual([(r["src"], r["verified"], r["via"]) for r in sched], [(f"schedule:{sch['id']}", 1, "internal")])
         self.assertTrue(self.led.verify()["ok"])
 
+    def test_standalone_task_stays_on_its_creators_line(self):
+        cli = HubClient(self.url, "w-key", headers={"X-Hub-Client": "hubctl"})
+        runner = HubClient(self.url, "w-key", headers={"X-Hub-Client": "runner@box"})
+        runner.post("/api/agents/heartbeat", {"name": "solo", "kind": "fake", "host": "box"})
+        task = cli.post("/api/tasks", {"prompt": "standalone question", "agent": "solo"})["task"]
+        runner.post("/api/tasks/claim", {"agents": ["solo"], "claimed_by": "solo@box"})
+        runner.post(f"/api/tasks/{task['id']}/finish", {"status": "done", "result": "answer", "claimed_by": "solo@box"})
+        rows = [r for r in self.rows() if r["task_id"] == task["id"]]
+        self.assertEqual([(r["kind"], r["src"], r["dst"]) for r in rows],
+                         [("task.create", "hubctl", "solo"), ("task.claim", "hubctl", "solo"), ("task.finish", "hubctl", "solo")])
+        self.assertEqual(rows[2]["detail"]["by"], "runner@box")
+        edges = {(e["src"], e["dst"]): e for e in flow.summary(self.led, "24h")["edges"]}
+        e = edges[("hubctl", "solo")]
+        self.assertEqual((e["req_bytes"], e["res_bytes"]), (len("standalone question"), len("answer")))
+        self.assertNotIn(("runner@box", "solo"), edges)
+
+    def test_successful_write_without_an_event_still_leaves_a_row(self):
+        self.ui.post("/api/projects", {"name": "fake-project"})
+        self.ui.post("/api/agents/heartbeat", {"name": "solo", "kind": "fake", "host": "box"})
+        self.ui.post("/api/agents/heartbeat", {"name": "solo", "kind": "fake", "host": "box"})
+        self.ui.post("/api/tasks/claim", {"agents": ["solo"], "claimed_by": "solo@box"})        # nothing to claim
+        task = self.ui.post("/api/tasks", {"prompt": "q", "agent": "solo"})["task"]
+        self.ui.post("/api/tasks/claim", {"agents": ["solo"], "claimed_by": "solo@box"})
+        self.ui.post(f"/api/tasks/{task['id']}/finish", {"status": "done", "result": "first", "claimed_by": "solo@box"})
+        late = HubClient(self.url, "w-key", headers={"X-Hub-Client": "runner@stale"})
+        late.post(f"/api/tasks/{task['id']}/finish", {"status": "done", "result": "second, ignored by the hub", "claimed_by": "x@y"})
+        w = self.rows("api.write")
+        self.assertEqual([(r["detail"]["route"], r["outcome"], r["src"]) for r in w],
+                         [("/api/projects", "ok", "web-ui"), ("/api/tasks/{id}/finish", "ignored", "runner@stale")])
+        self.assertEqual(w[1]["task_id"], task["id"])
+        self.assertGreater(w[1]["req_bytes"], 20)
+        self.assertIsNone(w[1]["req_sha256"])
+        self.assertEqual(len(self.rows("task.finish")), 1)
+        self.assertEqual(flow.summary(self.led, "24h")["totals"]["res_bytes"], len("first"))
+
+    def test_task_claimed_at_once_still_has_its_create_row(self):
+        stop = threading.Event()
+
+        def grab():
+            while not stop.is_set():
+                self.store.claim_next(["racer"], "racer@box")
+        th = [threading.Thread(target=grab, daemon=True) for _ in range(3)]
+        for t in th:
+            t.start()
+        ids = [self.store.create_task("default", "t", "p", "racer")["id"] for _ in range(150)]
+        stop.set()
+        for t in th:
+            t.join()
+        self.assertEqual(sorted(r["task_id"] for r in self.rows("task.create")), sorted(ids))
+
+    def test_run_finished_twice_across_a_restart_has_one_row(self):
+        run = self.ui.post("/api/runs", {"recipe": "single", "title": "t", "spec": {"prompt": "p", "agent": "nobody"}, "created_by": "web"})["run"]
+        self.ui.post(f"/api/runs/{run['id']}/cancel", {})
+        self.assertEqual(len(self.rows("run.finish")), 1)
+        self.led._runs.clear()          # as after a restart: nothing in memory
+        self.led.on_event({"event": "run", "run": self.store.get_run(run["id"])})
+        self.assertEqual(len(self.rows("run.finish")), 1)
+        self.assertEqual(self.led._run_info(run["id"])["src"], "web-ui")
+
     def test_lost_task_requeue_is_a_row(self):
         self.ui.post("/api/agents/heartbeat", {"name": "ghost", "kind": "fake", "host": "box"})
         task = self.ui.post("/api/tasks", {"prompt": "p", "agent": "ghost"})["task"]
@@ -519,6 +578,14 @@ class FlagsTest(unittest.TestCase):
         self.assertEqual(f[8:], [[], ["size"], ["size"], []])
         self.assertEqual(rows[9]["detail"]["usual_bytes"], 10_000)
 
+    def test_size_uses_the_exact_median(self):
+        t = self.noon()
+        sizes = [1, 2, 5000, 5001, 6000, 50_000]        # median 5000.5 -> ten times is 50005, not 50000
+        rows = [synth(iso(t + i), "task.create", dst="agent-a", req_bytes=b) for i, b in enumerate(sizes)]
+        self.assertEqual(self.flags(rows)[-1], [])
+        rows = [synth(iso(t + i), "task.create", dst="agent-a", req_bytes=b) for i, b in enumerate(sizes[:-1] + [50_005])]
+        self.assertEqual(self.flags(rows)[-1], ["size"])
+
     def test_night_only_for_non_human_non_scheduler(self):
         t = self.noon()
         night, day = iso(t - 9 * 3600), iso(t)       # 03:00 and 12:00 local
@@ -586,6 +653,22 @@ class BackfillTest(unittest.TestCase):
             self.assertEqual((s["totals"]["calls"], s["totals"]["res_bytes"]), (1, len("late answer")))
             hub.ledger.close()
 
+
+    def test_event_recorded_live_while_the_backfill_ran_is_counted_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "hub.sqlite3")
+            task = store.create_task("default", "t", "early", "old-a")
+            store.claim_next(["old-a"], "old-a@box")
+            store.finish_task(task["id"], "done", "answer")
+            led = audit.Ledger(Path(tmp) / "audit.sqlite3", store)
+            self.assertEqual(flow.backfill(led.path, store.db_path)["rows"], 2)
+            # the same finish also arrives live (it happened during the backfill's scan)
+            led.append("task.finish", src="unknown", src_kind="unknown", dst="old-a", task_id=task["id"], outcome="ok", res="answer")
+            e = [r for r in flow.entries(led, "30d", limit=500)["entries"] if r["kind"] == "task.finish"]
+            self.assertEqual([r["origin"] for r in e], ["live"])
+            self.assertEqual(flow.summary(led, "30d")["totals"]["res_bytes"], len("answer"))
+            self.assertEqual(flow.backfill(led.path, store.db_path)["rows"], 1)
+            led.close()
 
 if __name__ == "__main__":
     unittest.main()

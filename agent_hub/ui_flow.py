@@ -42,7 +42,7 @@ FLOW_JS = r"""
 /* ---------------- flow ledger: /flow and /settings ---------------- */
 let flowPeriod='24h',flowData=null,flowSeries='by_agent',flowTimer=0,flowOffset=0;
 const flowF={src:'',dst:'',kind:'',failed:false,flagged:false};
-const FKIND={'run.start':'ミッション開始','run.finish':'ミッション終了','task.create':'依頼','task.claim':'受け取り','task.finish':'結果','task.requeue':'回収','mcp.call':'MCP','message.post':'枠外の書き込み','artifact.add':'成果物','read.summary':'読み出し（まとめ）','auth.denied':'鍵違い','api.rejected':'断った','agent.seen':'エージェント登場','agent.delete':'エージェント削除','schedule.change':'定期の変更','settings.change':'設定の変更','audit.prune':'古い行の整理','audit.alarm':'台帳の異変'};
+const FKIND={'run.start':'ミッション開始','run.finish':'ミッション終了','task.create':'依頼','task.claim':'受け取り','task.finish':'結果','task.requeue':'回収','mcp.call':'MCP','message.post':'枠外の書き込み','artifact.add':'成果物','read.summary':'読み出し（まとめ）','auth.denied':'鍵違い','api.rejected':'断った','api.write':'記録の無い書き込み','agent.seen':'エージェント登場','agent.delete':'エージェント削除','schedule.change':'定期の変更','settings.change':'設定の変更','audit.prune':'古い行の整理','audit.alarm':'台帳の異変'};
 const FFLAG={chain:['連鎖','エージェントが呼んだ先がまた別を呼んだ'],burst:['連打','同じ相手へ短い間に大量'],size:['大きい','いつもより桁違いに大きい'],night:['夜中','人の UI・定期以外からの夜中の呼び出し']};
 const FOUT={ok:'成功',failed:'失敗',refused:'断った',cancelled:'中止',started:'開始',queued:'待機',claimed:'受取',requeued:'回収',alarm:'異変'};
 const FSRC={'human-ui':['人の UI','var(--acc)'],cli:['CLI','var(--command)'],scheduler:['定期','var(--acc2)'],'mcp-client':['MCP の客','var(--api)'],client:['外の客','var(--kimi)'],runner:['ランナー','var(--hub)'],hub:['ハブ','var(--hub)'],unknown:['不明','var(--warn)'],agent:['エージェント','var(--claude)']};
@@ -75,7 +75,7 @@ async function loadFlow(quiet){try{flowData=await api('/api/audit/summary?period
  document.querySelectorAll('#fperiod span').forEach(s=>s.classList.toggle('cur',s.dataset.p===flowPeriod));
  renderTiles();renderGraph();renderFlags();renderSeries();renderMatrix();loadEntries()}
 function chainState(c){const v=c.last_verify,h=c.head;if(!v)return`<span class="fstate">鎖: まだ確かめていない · ${h.rows} 行</span>`;if(v.ok)return`<span class="fstate ok" title="最後に確かめた ${esc(fmtDt(v.checked_at))}">✔ 鎖は切れていない · ${v.rows} 行 · ${esc(fmtDt(v.checked_at))}</span>`;return`<span class="fstate bad">✖ 鎖がここで切れた: ${esc(v.broken_at)} 行目 · ${esc(fmtDt(v.checked_at))}</span>`}
-function renderTiles(){const d=flowData,t=d.totals;$('#frec').innerHTML=d.recording?'':'<span class="fstate warn">⏸ 記録は止めてある</span>';
+function renderTiles(){const d=flowData,t=d.totals;$('#frec').innerHTML=(d.recording?'':'<span class="fstate warn">⏸ 記録は止めてある</span>')+(d.truncated?' <span class="fstate warn" title="30 日の行が一度に読む上限を超えた。古い分が入っていない">⚠ 行が多すぎて全部は数えていない（数字は少なめ）</span>':'');
  $('#fchain').innerHTML=chainState(d.chain)+(d.chain.alarms?` <span class="fstate bad">台帳の異変 ${d.chain.alarms}</span>`:'')+(d.chain.write_errors?` <span class="fstate bad">書けなかった行 ${d.chain.write_errors}</span>`:'');
  const tile=(k,v,s)=>`<div class="ftile"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s||'&nbsp;'}</div></div>`;
  $('#ftiles').innerHTML=tile('呼び出し',fmtN(t.calls),`ミッション ${fmtN(t.runs)} 件`)+tile('行き（依頼）',fmtB(t.req_bytes),`モデル入力 ${fmtN(t.req_tokens)} トークン`)+tile('帰り（結果）',fmtB(t.res_bytes),`出力 ${fmtN(t.res_tokens)} トークン`)+tile('費用',t.cost_usd?'$'+t.cost_usd.toFixed(2):'–','分かる分だけ')+tile('失敗・断った',fmtN(t.failed+t.refused),`失敗 ${t.failed} · 断った ${t.refused} · 中止 ${t.cancelled}`)+tile('印の付いた物',fmtN(t.flagged),t.unknown_caller?`呼んだ側が不明 ${t.unknown_caller} 件`:(t.backfilled?`後から作った行 ${t.backfilled}`:''))}

@@ -1,4 +1,5 @@
 """Flow ledger core: the hash chain, what verify() finds, append-only, settings, no bodies. Fake data only."""
+import queue
 import sqlite3
 import tempfile
 import time
@@ -6,13 +7,20 @@ import unittest
 from pathlib import Path
 
 from agent_hub import audit
-from agent_hub.audit import Ledger, verify_file
+from agent_hub.audit import DEFAULTS, Ctx, Ledger, verify_file
 
 
 def raw(path):
     c = sqlite3.connect(str(path), isolation_level=None)
     c.row_factory = sqlite3.Row
     return c
+
+
+def rows_of(path, kind):
+    c = raw(path)
+    out = [dict(r) for r in c.execute("SELECT * FROM flow_ledger WHERE kind=? ORDER BY seq", (kind,))]
+    c.close()
+    return out
 
 
 def force(path, sql, args=()):
@@ -277,6 +285,43 @@ class WriterTest(unittest.TestCase):
         self.assertEqual(sorted((r["kind"], r["res_bytes"]) for r in rows), [("auth.denied", None), ("auth.denied", None), ("read.summary", 1000)])
         self.assertIn('"count":4', "".join(r["detail"] for r in rows))
 
+
+    def test_settings_and_their_rows_are_all_or_nothing(self):
+        real = self.led._write
+
+        def broken(rows, meta=None):
+            raise sqlite3.OperationalError("disk I/O error")
+        self.led._write = broken
+        with self.assertRaises(ValueError):
+            self.led.set_settings({"flag_burst_count": 7, "flag_chain_depth": 3})
+        self.led._write = real
+        self.assertEqual(self.led.settings()["flag_burst_count"], DEFAULTS["flag_burst_count"])
+        self.assertEqual(rows_of(self.path, "settings.change"), [])
+        self.led.set_settings({"flag_burst_count": 7, "flag_chain_depth": 3})
+        self.assertEqual(len(rows_of(self.path, "settings.change")), 2)
+        self.assertEqual(Ledger(self.path).settings()["flag_burst_count"], 7)
+
+    def test_flush_gives_up_after_its_deadline(self):
+        live = self.led._q
+        self.led._q = queue.Queue(maxsize=1)     # a writer that never comes: the line is full
+        self.led._q.put("x")
+        t0 = time.time()
+        self.assertFalse(self.led.flush(timeout=0.3))
+        self.assertLess(time.time() - t0, 2)
+        self.led.flush = lambda timeout=0.2: Ledger.flush(self.led, 0.2)     # the callers' 30 s would only slow the test
+        with self.assertRaises(ValueError):
+            self.led.set_settings({"flag_burst_count": 9})
+        self.assertTrue(self.led.verify()["behind"])
+        self.led._q = live
+        del self.led.flush
+        self.assertTrue(self.led.flush())
+
+    def test_close_writes_out_what_was_only_counted(self):
+        led = Ledger(Path(self.tmp.name) / "other.sqlite3", background=True)
+        led.note_read(Ctx(client="reader", cred="read-token"), 1234)
+        led.close()
+        r = rows_of(Path(self.tmp.name) / "other.sqlite3", "read.summary")
+        self.assertEqual([x["res_bytes"] for x in r], [1234])
 
 class SettingsTest(unittest.TestCase):
     def setUp(self):

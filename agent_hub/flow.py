@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import sqlite3
 import statistics
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +36,9 @@ def _epoch(iso: str) -> float:
         return 0.0
 
 
+_WINDOW_LOCK = threading.Lock()
+
+
 def load_rows(ledger: audit.Ledger, since: str, until: str | None = None) -> list[dict[str, Any]]:
     """Live rows and backfilled rows from `since`, oldest first. Backfilled rows are marked origin='backfill'."""
     conn = ledger.reader()
@@ -48,8 +52,13 @@ def load_rows(ledger: audit.Ledger, since: str, until: str | None = None) -> lis
                 args.append(until)
             for r in conn.execute(q + " ORDER BY seq DESC LIMIT ?", args + [MAX_ROWS]):
                 row = dict(r)
+                if origin == "backfill" and conn.execute(
+                        "SELECT 1 FROM flow_ledger WHERE kind=? AND " + ("task_id=?" if row["task_id"] else "run_id=?") + " LIMIT 1",
+                        (row["kind"], row["task_id"] or row["run_id"])).fetchone():
+                    continue    # the live ledger has this event too (it happened while the backfill ran): count it once
                 row["detail"] = loads(row["detail"], {}) or {}
                 row["origin"] = origin
+                row["id"] = ("L" if origin == "live" else "B") + str(abs(row["seq"]))
                 out.append(row)
         out.sort(key=lambda r: (r["ts"], r["seq"]))
         return out
@@ -113,13 +122,13 @@ def compute_flags(rows: list[dict[str, Any]], s: dict[str, Any]) -> None:
     for r in rows:
         for key, b in _sizes(r):
             base.setdefault(key, []).append(b)
-    med = {k: int(statistics.median(v)) for k, v in base.items() if len(v) >= 5}
+    med = {k: statistics.median(v) for k, v in base.items() if len(v) >= 5}
     for r in rows:
         for key, b in _sizes(r):
             m = med.get(key)
             if b >= s["flag_size_abs_bytes"] or (m and b >= s["flag_size_min_bytes"] and b >= s["flag_size_factor"] * m):
                 r["flags"].append("size")
-                r["detail"] = {**r["detail"], "usual_bytes": m}
+                r["detail"] = {**r["detail"], "usual_bytes": int(m) if m else None}
                 break
     # 4. night: a call that did not come from the human UI or the scheduler, in the small hours (hub local time)
     a, b = s["flag_night_start"], s["flag_night_end"]
@@ -145,18 +154,20 @@ def flagged_window(ledger: audit.Ledger, period: str) -> tuple[list[dict[str, An
                 conn.execute("SELECT COUNT(*) FROM flow_backfill").fetchone()[0], dumps(settings))
     finally:
         conn.close()
-    now = time.time()
-    cached = getattr(ledger, "_flow_window", None)
-    if cached and cached[0] == mark and now - cached[1] < 10:
-        rows, now = cached[2], cached[1]
-    else:
-        rows = load_rows(ledger, _iso(now - BASELINE_SEC), _iso(now + 1))
-        compute_flags(rows, settings)
-        ledger._flow_window = (mark, now, rows)
+    with _WINDOW_LOCK:      # one rebuild at a time: viewers arriving together wait for it and share the result
+        now = time.time()
+        cached = getattr(ledger, "_flow_window", None)
+        if cached and cached[0] == mark and now - cached[1] < 10:
+            rows, now, truncated = cached[2], cached[1], cached[3]
+        else:
+            rows = load_rows(ledger, _iso(now - BASELINE_SEC), _iso(now + 1))
+            compute_flags(rows, settings)
+            live = sum(1 for r in rows if r["origin"] == "live")
+            truncated = live >= MAX_ROWS or len(rows) - live >= MAX_ROWS
+            ledger._flow_window = (mark, now, rows, truncated)
     start = _iso(now - span)
-    live = sum(1 for r in rows if r["origin"] == "live")
-    truncated = live >= MAX_ROWS or len(rows) - live >= MAX_ROWS
-    return [dict(r) for r in rows if r["ts"] >= start], now - span, now, bucket, truncated
+    # the row dicts are shared with the cache and with other requests: nothing below may change them
+    return [r for r in rows if r["ts"] >= start], now - span, now, bucket, truncated
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -303,8 +314,6 @@ def entries(ledger: audit.Ledger, period: str = "24h", *, src: str = "", dst: st
            and (not failed or r["outcome"] in BAD_OUTCOMES) and (not flagged or r["flags"])]
     limit, offset = max(1, min(int(limit), 500)), max(0, int(offset))
     page = out[offset:offset + limit]
-    for r in page:
-        r["id"] = ("L" if r["origin"] == "live" else "B") + str(abs(r["seq"]))
     return {"period": period, "total": len(out), "offset": offset, "limit": limit, "entries": page, "truncated": truncated,
             "kinds": sorted({r["kind"] for r in rows}), "srcs": sorted({r["src"] for r in rows}),
             "dsts": sorted({r["dst"] for r in rows})}
@@ -357,8 +366,12 @@ def backfill(audit_db: str | Path, hub_db: str | Path) -> dict[str, int]:
         dst.executescript(audit.SCHEMA)
         # what the live ledger already holds, per event: a task made before the ledger existed but finished after
         # it has a live finish and only its creation is rebuilt (nothing is counted twice, nothing is left out)
-        live = {(r[0], r[1]) for r in dst.execute(
-            "SELECT DISTINCT kind, COALESCE(task_id, run_id) FROM flow_ledger WHERE kind IN ('run.start','run.finish','task.create','task.finish')")}
+        def live_events() -> set[tuple[str, str]]:
+            return {(r[0], r[1]) for r in dst.execute(
+                "SELECT DISTINCT kind, COALESCE(task_id, run_id) FROM flow_ledger "
+                "WHERE kind IN ('run.start','run.finish','task.create','task.finish')")}
+
+        live = live_events()
         live_runs = {i for k, i in live if k == "run.start"}
         live_tasks = {i for k, i in live if k == "task.create"}
         agents = {r["name"]: r["host"] for r in src.execute("SELECT name,host FROM agents")}
@@ -413,6 +426,8 @@ def backfill(audit_db: str | Path, hub_db: str | Path) -> dict[str, int]:
         dst.execute("BEGIN IMMEDIATE")
         try:
             dst.execute("DELETE FROM flow_backfill")
+            now_live = live_events()    # again, inside the transaction: the hub may have recorded more meanwhile
+            rows = [r for r in rows if (r["kind"], r.get("task_id") or r.get("run_id")) not in now_live]
             n = len(rows)
             dst.executemany(f"INSERT INTO flow_backfill({_COLS}) VALUES({','.join('?' * len(audit.FIELDS))})",
                             [[-(n - i) if f == "seq" else r.get(f) for f in audit.FIELDS] for i, r in enumerate(rows)])

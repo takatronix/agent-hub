@@ -22,8 +22,10 @@ class _CountingWriter:
         self._raw, self._ledger, self._ctx = raw, ledger, ctx
 
     def write(self, data: bytes) -> Any:
-        self._ledger.note_read(self._ctx, len(data), requests=0)
-        return self._raw.write(data)
+        n = self._raw.write(data)       # raises when the reader is gone: then nothing is counted
+        if not data.startswith(b"HTTP/"):   # the response head is not payload (plain GETs count the body only)
+            self._ledger.note_read(self._ctx, len(data), requests=0)
+        return n
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._raw, name)
@@ -48,6 +50,13 @@ class FlowHandler(Handler):
                 elif method == "GET" and self._status == 200 and ctx.path.startswith("/api/") \
                         and ctx.path not in ("/api/health", "/api/stream"):
                     led.note_read(ctx, self._sent)
+                elif method != "GET" and 200 <= self._status < 300 and ctx.rows == 0 and not ctx.internal \
+                        and ctx.path.startswith("/api/") and ctx.path not in audit.QUIET_WRITES:
+                    try:
+                        size = int(self.headers.get("Content-Length") or 0)
+                    except (TypeError, ValueError):
+                        size = 0
+                    led.unrecorded_write(ctx, self._status, size)
 
     def _authorized(self, method: str, path: str, query: dict) -> bool:
         ok = super()._authorized(method, path, query)

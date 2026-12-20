@@ -68,6 +68,9 @@ BEGIN SELECT RAISE(ABORT, 'flow_ledger is append-only'); END;
 PENDING_BYTES_MAX = 256 * 1024 * 1024   # bodies waiting to be hashed by the writer; above this they are hashed inline
 
 ALWAYS = ("settings.change", "auth.denied", "api.rejected", "audit.prune", "audit.alarm")
+# Successful writes that are expected to leave no row of their own (polling, lines of a running task that are
+# counted on its task.finish row, the ledger's own routes). Every other write without a row gets `api.write`.
+QUIET_WRITES = ("/api/agents/heartbeat", "/api/tasks/claim", "/api/messages", "/api/audit/verify", "/api/audit/settings")
 
 DEFAULTS: dict[str, Any] = {
     "recording": True,
@@ -205,6 +208,7 @@ class Ctx:
         self.parent_task, self.actor, self.internal, self.ua, self.fwd = parent_task, actor, internal, ua, fwd
         self.method, self.path, self.forced = method, path, forced
         self.cache: dict[str, Any] = {}
+        self.rows = 0       # ledger rows this request has produced
 
 
 _tls = threading.local()
@@ -276,6 +280,11 @@ class Ledger:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(SCHEMA)
+        # look-ups from the request path use their own read-only connection: in WAL mode a reader never
+        # waits for the writer, so a slow ledger disk cannot hold up the hub
+        self._rlock = threading.Lock()
+        self._rconn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, check_same_thread=False, timeout=2)
+        self._rconn.row_factory = sqlite3.Row
         self.store = store
         self.errors = 0                 # rows that could not be written (shown in the UI; never raised)
         self.alarms = 0                 # times the stored head was not the one this process wrote last
@@ -283,6 +292,7 @@ class Ledger:
         self._settings: dict[str, Any] | None = None
         self._runs: dict[str, dict[str, Any]] = {}      # run_id -> originator (cache of the run.start row)
         self._seen: set[str] = set()                    # task ids whose task.create is written
+        self._origins: dict[str, dict[str, Any]] = {}   # task id (no run) -> who created it
         self._agents: dict[str, tuple[str, str]] = {}   # name -> (kind, host)
         self._schedules: dict[str, int] = {}            # id -> enabled
         self._throttle: dict[tuple, list] = {}          # refusal rows: key -> [last_written, pending, sample]
@@ -353,7 +363,8 @@ class Ledger:
         changes = self.validate_settings(changes)
         if "recording" in changes:
             self.flush_reads()      # close the read counters of the period that ends here
-        self.flush()
+        if not self.flush():
+            raise ValueError("the ledger is busy; nothing was changed")
         with self._lock:
             cur = self.settings()
             changed = {k: v for k, v in changes.items() if cur.get(k) != v}
@@ -361,13 +372,18 @@ class Ledger:
                 return cur
             new = {**cur, **changed}
             name, kind, verified = self.identify(ctx)
+            rows: list[dict[str, Any]] = []
             for k, v in changed.items():
-                # written here and now (not queued), so the change and its row cannot come apart
-                if self.append("settings.change", ctx=ctx, src=name, src_kind=kind, verified=verified, dst="hub",
-                               outcome="ok", detail={"key": k, "old": cur.get(k), "new": v}, direct=True) is None:
-                    raise ValueError("the ledger could not record this change, so it was not applied")
-            self._conn.execute("INSERT INTO flow_meta(key,value) VALUES('settings',?) "
-                               "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (dumps(new),))
+                self.append("settings.change", ctx=ctx, src=name, src_kind=kind, verified=verified, dst="hub",
+                            outcome="ok", detail={"key": k, "old": cur.get(k), "new": v}, hold=rows)
+            if len(rows) != len(changed):
+                raise ValueError("the ledger could not record this change, so it was not applied")
+            try:
+                # the rows and the new settings in one transaction: neither can exist without the other
+                self._write(rows, meta={"settings": dumps(new)})
+            except Exception as e:  # noqa: BLE001
+                self.errors += 1
+                raise ValueError(f"the ledger could not record this change, so it was not applied ({type(e).__name__})")
             self._settings = new
             return dict(new)
 
@@ -405,14 +421,14 @@ class Ledger:
         info = self._runs.get(run_id)
         if info:
             return info
-        self.flush()
-        with self._lock:
-            row = self._conn.execute("SELECT src,src_kind,verified,recipe,detail FROM flow_ledger "
-                                     "WHERE run_id=? AND kind='run.start' ORDER BY seq LIMIT 1", (run_id,)).fetchone()
+        # not in memory: the run started before this process did (rows of this process are cached when they
+        # are handed over, so there is no need to wait for the writer here)
+        row = self._lookup("SELECT src,src_kind,verified,recipe,detail FROM flow_ledger "
+                           "WHERE run_id=? AND kind='run.start' ORDER BY seq LIMIT 1", (run_id,))
         if row:
             info = {"src": row["src"], "src_kind": row["src_kind"], "verified": row["verified"],
                     "recipe": row["recipe"], "depth": int((loads(row["detail"], {}) or {}).get("depth") or 0),
-                    "started": True}
+                    "started": True, "stored": True}
         else:
             if run is None and self.store is not None:
                 try:
@@ -421,11 +437,44 @@ class Ledger:
                     run = None
             declared = (run or {}).get("created_by") or ""
             name, kind, _ = self.identify(Ctx(), declared)
-            info = {"src": name, "src_kind": kind, "verified": 0, "depth": 0, "recipe": (run or {}).get("recipe") or ""}
-        if len(self._runs) > 5000:
-            self._runs.clear()
-        self._runs[run_id] = info
-        return info
+            info = {"src": name, "src_kind": kind, "verified": 0, "depth": 0, "recipe": (run or {}).get("recipe") or "",
+                    "stored": True}
+        self._remember(self._runs, run_id, info)
+        return self._runs.get(run_id, info)
+
+    @staticmethod
+    def _remember(cache: dict, key: str, value: Any, limit: int = 5000) -> None:
+        """setdefault into a bounded cache: the oldest entries go first (never the whole cache at once)."""
+        cache.setdefault(key, value)
+        if len(cache) > limit:
+            for k in list(cache)[:limit // 5]:
+                if k != key:
+                    cache.pop(k, None)
+
+    def _lookup(self, sql: str, args: tuple = ()) -> sqlite3.Row | None:
+        try:
+            with self._rlock:
+                return self._rconn.execute(sql, args).fetchone()
+        except sqlite3.Error:
+            return None
+
+    def _task_origin(self, t: dict[str, Any], ctx: Ctx | None) -> dict[str, Any]:
+        """Who created a task that has no run. Kept from its task.create, so the claim and the result stay on
+        the creator -> agent line (the runner that reports them is named in the row's detail)."""
+        tid = t["id"]
+        info = self._origins.get(tid)
+        if info:
+            return info
+        if t["status"] == "queued" and t.get("created_at") == t.get("updated_at"):
+            name, kind, verified = self.identify(ctx)
+            info = {"src": name, "src_kind": kind, "verified": 1 if verified else 0, "depth": 0, "recipe": ""}
+        else:
+            row = self._lookup("SELECT src,src_kind,verified FROM flow_ledger WHERE task_id=? AND kind='task.create' "
+                               "ORDER BY seq LIMIT 1", (tid,))
+            info = {"src": row["src"], "src_kind": row["src_kind"], "verified": row["verified"], "depth": 0, "recipe": ""} \
+                if row else {"src": "unknown", "src_kind": "unknown", "verified": 0, "depth": 0, "recipe": ""}
+        self._remember(self._origins, tid, info, 20000)
+        return self._origins.get(tid, info)
 
     # -- writing ----------------------------------------------------------------------------------
     def _db_head(self) -> tuple[int, str]:
@@ -452,7 +501,7 @@ class Ledger:
                recipe: str = "", step: str = "", outcome: str = "", req: Any = None, res: Any = None,
                req_tokens: int | None = None, res_tokens: int | None = None, cost_usd: float | None = None,
                duration_ms: int | None = None, detail: dict[str, Any] | None = None, via: str | None = None,
-               ts: str | None = None, direct: bool = False) -> dict[str, Any] | None:
+               ts: str | None = None, direct: bool = False, hold: list | None = None) -> dict[str, Any] | None:
         """Write one row. `req` / `res` are bodies (measured and dropped) or ready (bytes, sha256) pairs.
         Never raises: a ledger problem must not break the hub (it is counted in `errors` instead)."""
         try:
@@ -460,7 +509,7 @@ class Ledger:
                 return None
             # bodies are measured (size + SHA-256) by the writer thread: hashing a large body releases the GIL,
             # and with many request threads that turns into a queue of its own
-            defer = self._q is not None and not direct and self._pending_bytes < PENDING_BYTES_MAX
+            defer = self._q is not None and not direct and hold is None and self._pending_bytes < PENDING_BYTES_MAX
             rb, rs = req if isinstance(req, tuple) else ((None, None) if defer else measure(req))
             sb, ss = res if isinstance(res, tuple) else ((None, None) if defer else measure(res))
             det = {k: v for k, v in (detail or {}).items() if v not in (None, "", [], {})}
@@ -476,7 +525,11 @@ class Ledger:
             for k in ("req_tokens", "res_tokens", "duration_ms"):
                 if row[k] is not None:
                     row[k] = max(0, min(int(row[k]), 2**62))
-            if defer:
+            if ctx is not None:
+                ctx.rows += 1
+            if hold is not None:
+                hold.append(row)    # the caller writes it (together with something else, in one transaction)
+            elif defer:
                 bodies = (None if isinstance(req, tuple) else req, None if isinstance(res, tuple) else res)
                 row["_bodies"], row["_held"] = bodies, sum(len(b) for b in bodies if b is not None)
                 self._pending_bytes += row["_held"]
@@ -491,8 +544,9 @@ class Ledger:
             print(f"audit: could not write a {kind} row: {type(e).__name__}: {e}", flush=True)
             return None
 
-    def _write(self, rows: list[dict[str, Any]]) -> None:
-        """Chain and insert rows in one transaction (the only place rows are written)."""
+    def _write(self, rows: list[dict[str, Any]], meta: dict[str, str] | None = None) -> None:
+        """Chain and insert rows in one transaction (the only place rows are written). `meta`: flow_meta
+        values that must change together with these rows."""
         with self._lock:
             head = self._db_head()
             self._conn.execute("BEGIN IMMEDIATE")
@@ -508,6 +562,9 @@ class Ledger:
                     head = self._insert(head, alarm)
                 for row in rows:
                     head = self._insert(head, row)
+                for k, v in (meta or {}).items():
+                    self._conn.execute("INSERT INTO flow_meta(key,value) VALUES(?,?) "
+                                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
                 self._conn.execute("COMMIT")
             except Exception:
                 try:
@@ -555,13 +612,17 @@ class Ledger:
                 return
 
     def flush(self, timeout: float = 30.0) -> bool:
-        """Wait until every row handed over before this call is in the file (not for rows that arrive later)."""
+        """Wait until every row handed over before this call is in the file (not for rows that arrive later).
+        False = the writer did not get there in time: what is read next may miss the newest rows."""
         if self._q is None or self._writer is None or not self._writer.is_alive() \
                 or threading.current_thread() is self._writer:
             return True
-        mark = threading.Event()
-        self._q.put(mark)
-        return mark.wait(timeout)
+        mark, deadline = threading.Event(), time.time() + timeout
+        try:
+            self._q.put(mark, timeout=timeout)      # one deadline for getting in line and for being reached
+        except queue.Full:
+            return False
+        return mark.wait(max(0.0, deadline - time.time()))
 
     def shutdown(self) -> None:
         """On a normal exit: write out the read counters and the refusal counts still held in memory."""
@@ -594,8 +655,11 @@ class Ledger:
             if run.get("created_at") != run.get("updated_at"):
                 return
             with self._ev:
-                if self._run_info(rid, run).get("started"):
+                # a run that was just created cannot have a row from before this process: memory is enough
+                if rid in self._runs and self._runs[rid].get("started"):
                     return
+                self._remember(self._runs, rid, {"src": "unknown", "src_kind": "unknown", "verified": 0, "depth": 0,
+                                                 "recipe": run["recipe"]})
                 self._runs[rid]["started"] = True
             if ctx is None and run.get("created_by") == "schedule":
                 name, kind, verified = f"schedule:{clean(spec.get('schedule_id'), 40)}", "scheduler", True
@@ -618,8 +682,7 @@ class Ledger:
             det.update({"depth": depth, "agents": [clean(a) for a in agents if isinstance(a, str)][:32],
                         "declared": clean(run.get("created_by")), "ua": ctx.ua if ctx is not None else "",
                         "schedule_id": clean(spec.get("schedule_id"), 40)})
-            self._runs[rid] = {"src": name, "src_kind": kind, "verified": 1 if verified else 0, "depth": depth,
-                               "recipe": run["recipe"], "started": True}
+            self._runs[rid].update({"src": name, "src_kind": kind, "verified": 1 if verified else 0, "depth": depth})
             self.append("run.start", ctx=ctx, src=name, src_kind=kind, verified=verified, dst="hub", run_id=rid,
                         recipe=run["recipe"], outcome="started", req=spec.get("prompt") if isinstance(spec.get("prompt"), str) else None,
                         detail=det)
@@ -629,10 +692,9 @@ class Ledger:
             if info.get("finished"):
                 return
             info["finished"] = True     # reserved here, so two finishes arriving together write one row
-        self.flush()
-        with self._lock:
-            if self._conn.execute("SELECT 1 FROM flow_ledger WHERE run_id=? AND kind='run.finish' LIMIT 1", (rid,)).fetchone():
-                return
+        # a run this process started is settled by the flag above; one from before it may already have its row
+        if info.get("stored") and self._lookup("SELECT 1 FROM flow_ledger WHERE run_id=? AND kind='run.finish' LIMIT 1", (rid,)):
+            return
         det = {}
         if status == "cancelled" and ctx is not None:
             det["cancelled_by"] = self.identify(ctx)[0]
@@ -652,8 +714,7 @@ class Ledger:
         if t.get("run_id"):
             info = self._run_info(t["run_id"])
         else:
-            name, kind, verified = self.identify(ctx)
-            info = {"src": name, "src_kind": kind, "verified": verified, "depth": 0, "recipe": ""}
+            info = self._task_origin(t, ctx)
         common = dict(ctx=ctx, src=info["src"], src_kind=info["src_kind"], verified=info["verified"], dst=t["agent"],
                       run_id=t.get("run_id"), task_id=tid, recipe=info.get("recipe") or "", step=t.get("step") or "")
         if status == "queued":
@@ -667,7 +728,7 @@ class Ledger:
             with self._ev:
                 if tid in self._seen:
                     return
-                if len(self._seen) > 20000:
+                if len(self._seen) > 40000:
                     self._seen.clear()
                 self._seen.add(tid)
             det: dict[str, Any] = {"model": clean(meta.get("model"), 48)}
@@ -817,6 +878,23 @@ class Ledger:
         except Exception:  # noqa: BLE001
             self.errors += 1
 
+    def unrecorded_write(self, ctx: Ctx, status: int, nbytes: int) -> None:
+        """A write the hub answered with success but that produced no row of its own: a route without a store
+        event (a new project, a recommendation query) or a result that changed nothing (the task was already
+        settled, or belongs to another runner now). Size only; the body is not kept or hashed."""
+        try:
+            pclass = path_class(ctx.path)
+            name, kind, verified = self.identify(ctx)
+            ignored = pclass.endswith("/finish") or pclass.endswith("/cancel")
+            tid = ctx.path.split("/")[3] if ignored and ctx.path.count("/") >= 4 else ""
+            self.append("api.write", ctx=ctx, src=name, src_kind=kind, verified=verified, dst="hub",
+                        task_id=tid if tid.startswith("task_") else None, run_id=tid if tid.startswith("run_") else None,
+                        outcome="ignored" if ignored else "ok", req=(max(0, int(nbytes or 0)), None),
+                        detail={"status": status, "method": ctx.method, "route": pclass, "ua": ctx.ua,
+                                "why": "nothing changed (already settled, or not this caller's task)" if ignored else ""})
+        except Exception:  # noqa: BLE001
+            self.errors += 1
+
     def note_read(self, ctx: Ctx, nbytes: int, requests: int = 1) -> None:
         """Count an answered GET. Reads are summed per caller into one `read.summary` row per period
         (a row per read would bury everything else: runners and browsers poll all day)."""
@@ -890,9 +968,11 @@ class Ledger:
     def verify(self, witness: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         """Walk the chain. Finds a changed row, a missing row and a moved row; with `witness` (heads saved
         elsewhere earlier: [{seq, hash}]) also a rebuilt chain or a cut-off tail."""
-        self.flush()
+        flushed = self.flush()
         t0 = time.time()
         res = verify_file(self.path, witness)
+        if not flushed:
+            res["behind"] = True    # the writer still held rows when this ran: they are not covered
         res["ms"] = int((time.time() - t0) * 1000)
         res["alarms"], res["write_errors"] = self.alarms, self.errors
         self._last_verify_at = time.time()
@@ -916,7 +996,8 @@ class Ledger:
             return 0
         from .store import _iso_plus
         cutoff = _iso_plus(now_iso(), -days * 86400)
-        self.flush()
+        if not self.flush():
+            return 0        # the writer is behind: try again on the next round
         with self._lock:
             first = self._conn.execute("SELECT MIN(seq) AS s FROM flow_ledger").fetchone()["s"]
             if first is None:
@@ -949,12 +1030,15 @@ class Ledger:
 
     def close(self) -> None:
         atexit.unregister(self.shutdown)
+        self.shutdown()     # read counters and refusal counts still in memory
         if self._q is not None and self._writer is not None and self._writer.is_alive():
             self._q.put(None)
             self._writer.join(timeout=10)
         self._q = None
         with self._lock:
             self._conn.close()
+        with self._rlock:
+            self._rconn.close()
 
 
 def verify_file(path: str | Path, witness: list[dict[str, Any]] | None = None) -> dict[str, Any]:
