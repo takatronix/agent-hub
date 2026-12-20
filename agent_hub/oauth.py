@@ -131,7 +131,9 @@ def normalize_mcp_url(value: str | None) -> str:
         u.port      # raises on a port that is not a number in range
     except ValueError:
         raise ValueError("ポート番号がおかしい") from None
-    if not re.fullmatch(r"[A-Za-z0-9.-]+|[0-9A-Fa-f:]+", u.hostname or ""):
+    host = u.hostname or ""
+    if not (re.fullmatch(r"[0-9A-Fa-f:]+", host) or all(re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                                                       for label in host.split("."))):
         raise ValueError("ホスト名がおかしい")
     local = u.hostname in ("127.0.0.1", "localhost", "::1")
     if u.scheme != "https" and not (u.scheme == "http" and local):
@@ -277,7 +279,7 @@ class OAuth:
     def register(self, body: bytes) -> dict[str, Any]:
         try:
             meta = json.loads(body.decode("utf-8")) if body else None
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (ValueError, RecursionError):   # bad UTF-8, bad JSON, absurd numbers, absurd nesting
             meta = None
         if not isinstance(meta, dict):
             raise OAuthError("invalid_client_metadata", "body must be a JSON object")
@@ -422,8 +424,6 @@ button{{font-size:1.05rem;padding:.55rem 1.2rem;margin-left:.5rem}}.err{{color:#
         grant_type = p.get("grant_type")
         if not grant_type:
             raise OAuthError("invalid_request", "grant_type is required")
-        if "resource" in p and p["resource"].rstrip("/") != self.mcp_url:
-            raise OAuthError("invalid_target", "unknown resource")
         if grant_type == "authorization_code":
             return self._exchange_code(p)
         if grant_type == "refresh_token":
@@ -448,6 +448,7 @@ button{{font-size:1.05rem;padding:.55rem 1.2rem;margin-left:.5rem}}.err{{color:#
                 raise bad
             if now >= rec["expires"]:
                 raise bad
+            self._check_resource(p)
             if p.get("client_id") != rec["client_id"]:
                 raise bad
             if "redirect_uri" in p and p["redirect_uri"] != rec["redirect_uri"]:
@@ -493,6 +494,7 @@ button{{font-size:1.05rem;padding:.55rem 1.2rem;margin-left:.5rem}}.err{{color:#
                 if reused:
                     self._log(f"替えた後の古い更新トークンが来たので、つながりを切った: {reused}")
                 raise bad
+            self._check_resource(p)
             if "client_id" in p and p["client_id"] != row["client_id"]:
                 raise bad                       # a public client may leave it out; a wrong one is refused
             access, refresh = self._new_tokens()
@@ -500,6 +502,11 @@ button{{font-size:1.05rem;padding:.55rem 1.2rem;margin-left:.5rem}}.err{{color:#
                       " prev_refresh_hash=?, rotated_at=?, last_used_at=? WHERE id=?",
                       (_sha(access), now + ACCESS_TTL, _sha(refresh), now + REFRESH_TTL, h, now, now, row["id"]))
         return self._token_response(access, refresh)
+
+    def _check_resource(self, p: dict[str, str]) -> None:
+        """After replay detection, before anything is issued: a token is only ever for this resource."""
+        if "resource" in p and p["resource"].rstrip("/") != self.mcp_url:
+            raise OAuthError("invalid_target", "unknown resource")
 
     @staticmethod
     def _new_tokens() -> tuple[str, str]:
@@ -533,7 +540,8 @@ button{{font-size:1.05rem;padding:.55rem 1.2rem;margin-left:.5rem}}.err{{color:#
         rows = self.store._conn.execute("SELECT * FROM oauth_grants ORDER BY created_at DESC").fetchall()
         out = []
         for r in rows:
-            state = "revoked" if r["revoked_at"] is not None else ("expired" if now >= r["refresh_expires"] else "active")
+            state = "revoked" if r["revoked_at"] is not None else ("expired" if now >= r["refresh_expires"] else
+                                                                   "active" if r["resource"] == self.mcp_url else "other-url")
             out.append({"id": r["id"], "client": r["client_name"], "status": state, "created_at": _iso(r["created_at"]),
                         "last_used_at": _iso(r["last_used_at"]), "expires_at": _iso(r["refresh_expires"]),
                         "revoked_at": _iso(r["revoked_at"])})

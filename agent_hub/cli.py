@@ -87,7 +87,7 @@ def main(argv: list[str] | None = None) -> None:
         if not grants:
             print("（つながりは無い）", file=sys.stderr)
         for g in grants:
-            print(f"{g['id']}  {g['status']:<8} {g['client'][:24] or '(名前なし)':<24}  つないだ {g['created_at']}  "
+            print(f"{g['id']}  {g['status']:<9} {g['client'][:24] or '(名前なし)':<24}  つないだ {g['created_at']}  "
                   f"最後に使った {g['last_used_at'] or '-'}  期限 {g['expires_at']}")
     elif a.cmd == "oauth-revoke":
         n = c.post(f"/api/oauth/grants/{a.grant_id}/revoke", {})["revoked"]

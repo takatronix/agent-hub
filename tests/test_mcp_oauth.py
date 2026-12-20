@@ -194,7 +194,8 @@ class OAuthBadUrlTest(_Base):
         for bad in ("", "https://hub.example", "https://hub.example/other", "https://u:p@hub.example/mcp",
                     "https://hub.example/mcp?x=1", "ftp://hub.example/mcp", "http://hub.example/mcp",
                     "https://hub.example:99999/mcp", "https://hub.example:abc/mcp", "https://hub exa.mple/mcp",
-                    "https://@hub.example/mcp", "https://hub.example/mcp#x", "https://hub_x!.example/mcp"):
+                    "https://@hub.example/mcp", "https://hub.example/mcp#x", "https://hub_x!.example/mcp",
+                    "https://hub..example/mcp", "https://-hub.example/mcp", "https://hub.example./mcp"):
             with self.assertRaises(ValueError, msg=bad):
                 oauth.normalize_mcp_url(bad)
 
@@ -566,8 +567,10 @@ class OAuthFlowTest(_Base):
         self.assertEqual(back["error"], "unsupported_response_type")
         self.assertEqual(self.token_req(grant_type="client_credentials")[1]["error"], "unsupported_grant_type")
         self.assertEqual(self.token_req(grant_type="password", username="a", password="b")[1]["error"], "unsupported_grant_type")
-        self.assertEqual(self.token_req(grant_type="refresh_token", refresh_token="x", resource="https://o.example/mcp")[1]["error"], "invalid_target")
+        self.assertEqual(self.token_req(grant_type="refresh_token", refresh_token="x", resource="https://o.example/mcp")[1]["error"], "invalid_grant")
         self.assertEqual(self.http("POST", "/mcp/oauth/register", b"[1]")[0].status, 400)
+        self.assertEqual(self.http("POST", "/mcp/oauth/register", b'{"redirect_uris": ' + b"9" * 6000 + b"}")[0].status, 400)
+        self.assertEqual(self.http("POST", "/mcp/oauth/register", b"[" * 8000)[0].status, 400)
         self.assertEqual(self.http("POST", "/mcp/oauth/register", b"\xff\xfe")[0].status, 400)
         self.assertEqual(self.http("POST", "/mcp/oauth/token", b"\xff\xfe")[0].status, 400)
         r, out = self.http("POST", "/mcp/oauth/register", b"x" * (oauth.MAX_BODY + 1))
@@ -670,6 +673,28 @@ class OAuthFlowTest(_Base):
         r, res = self.token_req(grant_type="refresh_token", refresh_token=tok["refresh_token"])
         self.assertEqual((r.status, res["error"]), (400, "invalid_grant"))
         self.assertEqual(self.mcp("mcp-tok")[0].status, 200)
+        self.assertEqual([g["status"] for g in self.get_json("/api/oauth/grants", token="write-tok")[1]["grants"]], ["other-url"])
+
+    def test_replay_is_noticed_before_the_resource_check(self):
+        _, reg = self.register()
+        verifier, challenge = self.pkce()
+        back = self.code_from(self.consent(self.auth_params(reg["client_id"], challenge), self.passcode())[0])
+        args = dict(grant_type="authorization_code", code=back["code"], client_id=reg["client_id"], code_verifier=verifier)
+        r, tok = self.token_req(**args)
+        r, res = self.token_req(**args, resource="https://other.example/mcp")     # replay dressed with another resource
+        self.assertEqual((r.status, res["error"]), (400, "invalid_grant"))
+        self.assertEqual(self.mcp(tok["access_token"])[0].status, 401)
+        client_id, tok = self.connect()
+        r, tok2 = self.token_req(grant_type="refresh_token", refresh_token=tok["refresh_token"])
+        self.now += oauth.REFRESH_REUSE_GRACE + 1
+        r, res = self.token_req(grant_type="refresh_token", refresh_token=tok["refresh_token"], resource="https://other.example/mcp")
+        self.assertEqual((r.status, res["error"]), (400, "invalid_grant"))
+        self.assertEqual(self.mcp(tok2["access_token"])[0].status, 401)
+        # a live token asked for another resource: refused, and nothing rotates
+        client_id, tok = self.connect()
+        r, res = self.token_req(grant_type="refresh_token", refresh_token=tok["refresh_token"], resource="https://other.example/mcp")
+        self.assertEqual((r.status, res["error"]), (400, "invalid_target"))
+        self.assertEqual(self.token_req(grant_type="refresh_token", refresh_token=tok["refresh_token"])[0].status, 200)
 
     def test_outstanding_code_keeps_its_client_through_cleanup(self):
         _, reg = self.register()
