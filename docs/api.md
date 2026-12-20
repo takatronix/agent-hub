@@ -134,7 +134,7 @@ artifact の fields は `kind="file"`, `name="artifact"`, `content=""`, `summary
 
 ### OAuth（`/mcp` 用。`HUB_MCP_OAUTH_URL` がある時だけ）
 
-オーナー側（`hubctl oauth-*` が叩く）。OAuth がオフの Hub では 409。
+オーナー側（`hubctl oauth-*` が叩く）。OAuth がオフの Hub にはこの道が無い（今まで通り 404）。
 
 | Method | Path | 入力 | 返り値 |
 |---|---|---|---|

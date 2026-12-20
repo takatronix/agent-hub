@@ -178,8 +178,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt: str, *args: Any) -> None:
         if os.environ.get("HUB_LOG"):
-            if self.hub.oauth is not None and args and isinstance(args[0], str) and "/mcp/oauth/" in args[0]:
-                args = (re.sub(r"\?\S*", "?…", args[0]),) + args[1:]  # state・PKCE の値を access log に残さない
+            if self.hub.oauth is not None and args and isinstance(args[0], str) \
+                    and re.match(r"\S+ /(mcp|\.well-known)(?![^/?\s])", args[0]):
+                # OAuth がオンの間、外に出ている道（/mcp…・発見用）の query は access log に残さない（state・PKCE・誤って付いたトークン）
+                args = (re.sub(r"\?\S*", "?…", args[0]),) + args[1:]
             super().log_message(fmt, *args)
 
     # -- plumbing -----------------------------------------------------------
@@ -195,10 +197,17 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self, method: str) -> None:
         url = urlsplit(self.path)
         path, query = url.path, parse_qs(url.query)
-        n = int(self.headers.get("Content-Length") or 0)
         oa = self.hub.oauth
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            if oa is None:
+                raise                           # OAuth がオフの間は今まで通り
+            self.close_connection = True
+            return self._json({"error": "bad Content-Length"}, 400)
         if oa is not None and oa.is_public_path(path):
-            return self._oauth_public(oa, method, path, query, n)
+            # repeated OAuth parameters must be seen as repeated, blank or not
+            return self._oauth_public(oa, method, path, parse_qs(url.query, keep_blank_values=True), n)
         self._raw_body = self.rfile.read(n) if n > 0 else b""
         try:
             if not self._authorized(method, path, query):
@@ -308,8 +317,7 @@ class Handler(BaseHTTPRequestHandler):
     def _oauth_admin(self, method: str, path: str) -> None:
         """Owner side (hubctl oauth-*). Reached through /api, so the write token (read token for the list) is needed."""
         oa = self.hub.oauth
-        if oa is None:
-            raise ApiError(409, "oauth is off (set HUB_MCP_OAUTH_URL on the hub)")
+        assert oa is not None                   # _api routes here only while OAuth is on
         if path == "/api/oauth/passcode" and method == "POST":
             return self._json(oa.issue_passcode(), 201)
         if path == "/api/oauth/grants" and method == "GET":
@@ -354,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/health":
             return self._json({"ok": True, "time": time.time()})
-        if path.startswith("/api/oauth/"):
+        if self.hub.oauth is not None and path.startswith("/api/oauth/"):
             return self._oauth_admin(method, path)
         if path == "/api/projects" and method == "GET":
             return self._json({"projects": st.list_projects()})

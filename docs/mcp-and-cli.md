@@ -399,7 +399,7 @@ bin/hubctl --hub http://<hub>:8765 --token "$HUB_TOKEN" agents
 | `parallel` | `PROMPT`, `--agents CSV` 必須、`--workdir`, `--project default`, `--no-wait` | parallel run を作成 |
 | `cancel` | `RUN_ID` | run を cancel し、返された `{run}` を JSON 表示 |
 | `transcript` | `TASK_ID` | 全 message を `--- [role] ts` と本文で表示 |
-| `oauth-code` | なし | `/mcp` の OAuth の同意ページに打つ合言葉を出す（[OAuth](#claude-のカスタムコネクタoauth)。OAuth がオフの Hub では 409） |
+| `oauth-code` | なし | `/mcp` の OAuth の同意ページに打つ合言葉を出す（[OAuth](#claude-のカスタムコネクタoauth)。OAuth がオフの Hub では「オフ」と言って終わる） |
 | `oauth-list` | なし | OAuth でつないだ客の一覧（トークンは出ない） |
 | `oauth-revoke` | `GRANT_ID` または `all` | つながりを切る |
 

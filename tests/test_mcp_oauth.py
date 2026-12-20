@@ -115,6 +115,23 @@ class _Base(unittest.TestCase):
         r, out = self.post_form("/mcp/oauth/token", fields)
         return r, json.loads(out)
 
+    def check_static_transports(self):
+        """Every way the static tokens were accepted before still works, and still only where it did."""
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        for tok, want in (("write-tok", 200), ("mcp-tok", 200), ("read-tok", 401), ("nope", 401)):
+            self.assertEqual(self.mcp(tok)[0].status, want, tok)
+            self.assertEqual(self.mcp(None, headers={"X-Hub-Token": tok})[0].status, want, tok)
+            self.assertEqual(self.post_json("/mcp?token=" + tok, ping)[0].status, want, tok)
+        for tok, want in (("write-tok", 200), ("read-tok", 200), ("mcp-tok", 401), ("nope", 401)):
+            self.assertEqual(self.get_json("/api/agents", token=tok)[0].status, want, tok)
+            self.assertEqual(self.http("GET", "/api/agents", headers={"X-Hub-Token": tok})[0].status, want, tok)
+            self.assertEqual(self.get_json("/api/agents?token=" + tok)[0].status, want, tok)
+        # a good header wins over a bad query, as before
+        self.assertEqual(self.post_json("/mcp?token=nope", ping, token="mcp-tok")[0].status, 200)
+        self.assertEqual(self.get_json("/api/health")[0].status, 200)
+        self.assertEqual(self.http("GET", "/", token="read-tok")[0].status, 200)
+        self.assertEqual(self.http("GET", "/")[0].status, 401)
+
     def connect(self):
         """register → consent with a fresh passcode → code → tokens."""
         _, reg = self.register()
@@ -146,7 +163,12 @@ class OAuthOffTest(_Base):
         self.assertEqual(self.mcp("hubat_" + "x" * 43)[0].status, 401)
         # the owner commands say it is off; nothing is created in the database
         r, res = self.post_json("/api/oauth/passcode", {}, token="write-tok")
-        self.assertEqual(r.status, 409)
+        self.assertEqual((r.status, res), (404, {"error": "no route POST /api/oauth/passcode"}))    # as any unknown route
+        self.assertEqual(self.get_json("/api/oauth/grants", token="read-tok")[0].status, 404)
+        with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
+            cli.main(["--hub", f"http://127.0.0.1:{self.port}", "--token", "write-tok", "oauth-code"])
+        self.assertIn("オフ", str(cm.exception))
+        self.check_static_transports()
         tables = [x["name"] for x in self.store._conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
         self.assertFalse([t for t in tables if t.startswith("oauth")])
 
@@ -217,7 +239,7 @@ class OAuthFlowTest(_Base):
         self.assertEqual(r.getheader("X-Frame-Options"), "DENY")
         self.assertEqual(r.getheader("Cache-Control"), "no-store")
         text = page.decode("utf-8")
-        self.assertIn('name="passcode"', text)
+        self.assertIn('<input type="password" name="passcode"', text)
         self.assertIn("hubctl oauth-code", text)
         self.assertIn("claude.ai", text)
         code_word = self.passcode()
@@ -236,7 +258,8 @@ class OAuthFlowTest(_Base):
         self.assertEqual(r.status, 200)
         self.assertEqual(res["result"]["serverInfo"]["name"], "agent-hub")
         r, res = self.mcp(at, "tools/list")
-        self.assertEqual(len(res["result"]["tools"]), 12)       # same 12 tools as HUB_MCP_TOKEN, no more
+        self.assertEqual(len(res["result"]["tools"]), 12)
+        self.assertEqual(res, self.mcp("mcp-tok", "tools/list")[1])     # exactly what HUB_MCP_TOKEN sees, no more
         r, res = self.mcp(at, "tools/call", {"name": "list_agents", "arguments": {"include_offline": True}})
         self.assertIn("fake-x", res["result"]["content"][0]["text"])
 
@@ -260,30 +283,26 @@ class OAuthFlowTest(_Base):
         self.assertTrue(any("つながった" in line for line in self.logs))
 
     def test_bearer_tokens_unchanged_while_on(self):
-        self.assertEqual(self.mcp("mcp-tok")[0].status, 200)
-        self.assertEqual(self.mcp("write-tok")[0].status, 200)
-        self.assertEqual(self.mcp("read-tok")[0].status, 401)
+        self.check_static_transports()
         self.assertEqual(self.mcp(None)[0].status, 401)
-        self.assertEqual(self.get_json("/api/agents", token="mcp-tok")[0].status, 401)
-        self.assertEqual(self.get_json("/api/agents", token="read-tok")[0].status, 200)
-        self.assertEqual(self.get_json("/api/health")[0].status, 200)
         r, _ = self.http("GET", "/mcp", token="mcp-tok")
         self.assertEqual((r.status, r.getheader("Allow")), (405, "POST"))
 
     def test_pkce_is_mandatory(self):
         _, reg = self.register()
         verifier, challenge = self.pkce()
+        word = self.passcode()
         for over in ({"code_challenge": None, "code_challenge_method": None}, {"code_challenge_method": "plain"},
                      {"code_challenge_method": None}, {"code_challenge": "short"}):
             params = self.auth_params(reg["client_id"], challenge, **over)
             for r in (self.http("GET", "/mcp/oauth/authorize?" + urlencode(params))[0],
-                      self.consent(params, self.passcode())[0]):
+                      self.consent(params, word)[0]):
                 back = self.code_from(r)
                 self.assertEqual(back["error"], "invalid_request", over)
                 self.assertNotIn("code", back)
-        # the passcode minted above is still unused: a refused request never consumes it. Now the token side.
+        # a refused request never consumed the passcode: that same one still works. Now the token side.
         params = self.auth_params(reg["client_id"], challenge)
-        back = self.code_from(self.consent(params, self.passcode())[0])
+        back = self.code_from(self.consent(params, word)[0])
         r, res = self.token_req(grant_type="authorization_code", code=back["code"], redirect_uri=REDIRECT,
                                 client_id=reg["client_id"])
         self.assertEqual((r.status, res["error"]), (400, "invalid_grant"))
@@ -424,21 +443,22 @@ class OAuthFlowTest(_Base):
 
     def test_list_and_revoke(self):
         client_id, tok = self.connect()
-        _, tok_b = self.connect()
+        self.now += 10
+        client_b, tok_b = self.connect()
         r, res = self.get_json("/api/oauth/grants", token="write-tok")
         self.assertEqual(r.status, 200)
         self.assertEqual([g["status"] for g in res["grants"]], ["active", "active"])
         self.assertNotIn(tok["access_token"], json.dumps(res))
-        gid = [g["id"] for g in res["grants"]][-1]
+        gid = res["grants"][-1]["id"]                              # newest first: the last one is the first connection
         self.assertEqual(self.mcp(tok["access_token"])[0].status, 200)
         r, res = self.post_json(f"/api/oauth/grants/{gid}/revoke", {}, token="write-tok")
         self.assertEqual(res, {"revoked": 1})
-        states = {tok["access_token"]: self.mcp(tok["access_token"])[0].status,
-                  tok_b["access_token"]: self.mcp(tok_b["access_token"])[0].status}
-        self.assertEqual(sorted(states.values()), [200, 401])
-        dead = tok if states[tok["access_token"]] == 401 else tok_b
-        r, res = self.token_req(grant_type="refresh_token", refresh_token=dead["refresh_token"], client_id=client_id)
+        self.assertEqual(self.mcp(tok["access_token"])[0].status, 401)
+        self.assertEqual(self.mcp(tok_b["access_token"])[0].status, 200)
+        r, res = self.token_req(grant_type="refresh_token", refresh_token=tok["refresh_token"], client_id=client_id)
         self.assertEqual((r.status, res["error"]), (400, "invalid_grant"))
+        r, tok_b = self.token_req(grant_type="refresh_token", refresh_token=tok_b["refresh_token"], client_id=client_b)
+        self.assertEqual(r.status, 200)                             # the other connection is untouched
         self.assertEqual(self.post_json(f"/api/oauth/grants/{gid}/revoke", {}, token="write-tok")[1], {"revoked": 0})
         self.assertEqual(self.post_json("/api/oauth/grants/all/revoke", {}, token="write-tok")[1], {"revoked": 1})
         self.assertEqual(self.mcp(tok["access_token"])[0].status, 401)
@@ -485,6 +505,9 @@ class OAuthFlowTest(_Base):
         # repeated parameters, wrong resource, unknown grant type, junk bodies
         r, _ = self.http("GET", "/mcp/oauth/authorize?" + urlencode(params) + "&client_id=" + reg["client_id"])
         self.assertEqual(r.status, 400)
+        r, _ = self.http("GET", "/mcp/oauth/authorize?redirect_uri=&" + urlencode(params))       # blank + real = repeated
+        self.assertEqual(r.status, 400)
+        self.assertIsNone(r.getheader("Location"))
         back = self.code_from(self.http("GET", "/mcp/oauth/authorize?" + urlencode({**params, "resource": "https://other.example/mcp"}))[0])
         self.assertEqual(back["error"], "invalid_target")
         back = self.code_from(self.http("GET", "/mcp/oauth/authorize?" + urlencode({**params, "response_type": "token"}))[0])
@@ -503,6 +526,56 @@ class OAuthFlowTest(_Base):
         self.assertEqual(self.register()[0].status, 429)
         self.now += 3601
         self.assertEqual(self.register()[0].status, 201)
+
+    def test_token_request_may_omit_what_oauth21_dropped(self):
+        _, reg = self.register()
+        verifier, challenge = self.pkce()
+        back = self.code_from(self.consent(self.auth_params(reg["client_id"], challenge), self.passcode())[0])
+        r, tok = self.token_req(grant_type="authorization_code", code=back["code"], client_id=reg["client_id"],
+                                code_verifier=verifier)             # no redirect_uri
+        self.assertEqual(r.status, 200)
+        r, tok2 = self.token_req(grant_type="refresh_token", refresh_token=tok["refresh_token"])    # no client_id
+        self.assertEqual(r.status, 200)
+        self.assertEqual(self.mcp(tok2["access_token"])[0].status, 200)
+        # the code exchange still needs the client it was issued to
+        back = self.code_from(self.consent(self.auth_params(reg["client_id"], challenge), self.passcode())[0])
+        r, res = self.token_req(grant_type="authorization_code", code=back["code"], code_verifier=verifier)
+        self.assertEqual((r.status, res["error"]), (400, "invalid_grant"))
+
+    def test_first_grant_of_an_old_registration_keeps_its_client(self):
+        _, reg = self.register()
+        self.now += 2 * 86400                                       # registered two days ago, never connected
+        verifier, challenge = self.pkce()
+        params = self.auth_params(reg["client_id"], challenge)
+        back = self.code_from(self.consent(params, self.passcode())[0])
+        r, tok = self.token_req(grant_type="authorization_code", code=back["code"], client_id=reg["client_id"],
+                                code_verifier=verifier)
+        self.assertEqual(r.status, 200)
+        self.assertIsNotNone(self.hub.oauth._client(reg["client_id"]))
+        self.assertEqual(self.http("GET", "/mcp/oauth/authorize?" + urlencode(params))[0].status, 200)
+
+    def test_access_log_keeps_no_query_and_bad_framing_is_answered(self):
+        import os
+        from unittest import mock
+        client_id, tok = self.connect()
+        _, challenge = self.pkce()
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"HUB_LOG": "1"}), contextlib.redirect_stderr(err):
+            self.assertEqual(self.mcp(None, path="/mcp?token=" + tok["access_token"])[0].status, 401)
+            self.assertEqual(self.mcp(None, path="/mcp?token=mcp-tok")[0].status, 200)
+            self.http("GET", "/mcp/oauth/authorize?" + urlencode(self.auth_params(client_id, challenge, state="st-secret")))
+            self.assertEqual(self.get_json("/.well-known/oauth-authorization-server?x=y-secret")[0].status, 200)
+            self.assertEqual(self.get_json("/api/agents?limit=7", token="read-tok")[0].status, 200)
+        logged = err.getvalue()
+        self.assertIn("POST /mcp?… ", logged)
+        self.assertIn("GET /mcp/oauth/authorize?… ", logged)
+        self.assertIn("GET /api/agents?limit=7 ", logged)           # the tailnet-only side logs as before
+        for secret in (tok["access_token"], "mcp-tok", "st-secret", "y-secret", challenge, client_id):
+            self.assertNotIn(secret, logged)
+        # a nonsense Content-Length gets a plain 400 instead of a dropped connection
+        r, out = self.http("POST", "/mcp/oauth/token", headers={"Content-Length": "abc"})
+        self.assertEqual(r.status, 400)
+        self.assertEqual(self.mcp("mcp-tok")[0].status, 200)
 
     def test_client_table_is_capped_and_keeps_connected_clients(self):
         client_id, tok = self.connect()

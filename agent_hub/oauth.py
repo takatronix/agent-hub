@@ -367,7 +367,7 @@ class OAuth:
 <p>ハブのマシンの端末で <code>hubctl oauth-code</code> を実行して出た合言葉を入れてください（5 分・1 回きり）。</p>
 <p class="warn">自分で Claude の画面から始めた接続でなければ、何も入れずにこのページを閉じてください。</p>
 {msg}<form method="post" action="{PATH_AUTHORIZE}" autocomplete="off">{hidden}
-<input name="passcode" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX" maxlength="20" required autofocus>
+<input type="password" name="passcode" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX" maxlength="20" required autofocus>
 <button type="submit">許可する</button></form>"""
         return self._page("agent-hub への接続の許可", body, status=status, raw=True)
 
@@ -380,7 +380,7 @@ class OAuth:
 body{{font-family:system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem;line-height:1.7;color:#1c1c1c;background:#fafafa}}
 h1{{font-size:1.25rem}}table{{border-collapse:collapse;margin:1rem 0}}th,td{{text-align:left;padding:.3rem .8rem .3rem 0;vertical-align:top}}
 th{{font-weight:600;white-space:nowrap}}code{{background:#eee;padding:.1rem .3rem;border-radius:4px}}
-input[name=passcode]{{font-size:1.3rem;letter-spacing:.12em;padding:.5rem;width:12rem;text-transform:uppercase}}
+input[name=passcode]{{font-size:1.3rem;letter-spacing:.12em;padding:.5rem;width:12rem}}
 button{{font-size:1.05rem;padding:.55rem 1.2rem;margin-left:.5rem}}.err{{color:#b00020;font-weight:600}}.warn{{color:#6b4e00}}
 </style></head><body><h1>{html.escape(title)}</h1>{inner}</body></html>"""
         return status, dict(_PAGE_HEADERS), doc.encode("utf-8")
@@ -411,25 +411,27 @@ button{{font-size:1.05rem;padding:.55rem 1.2rem;margin-left:.5rem}}.err{{color:#
             rec["used"] = True                  # single use, whatever happens next
             if now >= rec["expires"]:
                 raise bad
-            if p.get("client_id") != rec["client_id"] or p.get("redirect_uri") != rec["redirect_uri"]:
+            if p.get("client_id") != rec["client_id"]:
                 raise bad
+            if "redirect_uri" in p and p["redirect_uri"] != rec["redirect_uri"]:
+                raise bad                       # OAuth 2.1 dropped it from this request; when sent it must match
             verifier = p.get("code_verifier") or ""
             if not _VERIFIER_RE.fullmatch(verifier):
                 raise OAuthError("invalid_grant", "code_verifier is required (PKCE)")
             digest = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
             if not hmac.compare_digest(digest, rec["challenge"]):
                 raise OAuthError("invalid_grant", "code_verifier does not match")
-            if self._client(rec["client_id"]) is None:
-                raise bad
             grant_id = new_id("grant")
             access, refresh = self._new_tokens()
             with self.store.lock:
-                self._prune(now)
+                if self._client(rec["client_id"]) is None:
+                    raise bad
                 self.store._conn.execute(
                     "INSERT INTO oauth_grants(id, client_id, client_name, created_at, last_used_at, access_hash,"
                     " access_expires, refresh_hash, refresh_expires) VALUES (?,?,?,?,?,?,?,?,?)",
                     (grant_id, rec["client_id"], rec["client_name"], now, None, _sha(access), now + ACCESS_TTL,
                      _sha(refresh), now + REFRESH_TTL))
+                self._prune(now)                # after the insert: this client now has a grant and stays
             rec["grant_id"] = grant_id
         self._log(f"つながった: {grant_id}（{rec['client_name'] or '名前なし'}）")
         return self._token_response(access, refresh)
@@ -448,8 +450,10 @@ button{{font-size:1.05rem;padding:.55rem 1.2rem;margin-left:.5rem}}.err{{color:#
                     self._revoke(old["id"])
                     self._log(f"替えた後の古い更新トークンが来たので、つながりを切った: {old['id']}")
                 raise bad
-            if row["revoked_at"] is not None or now >= row["refresh_expires"] or p.get("client_id") != row["client_id"]:
+            if row["revoked_at"] is not None or now >= row["refresh_expires"]:
                 raise bad
+            if "client_id" in p and p["client_id"] != row["client_id"]:
+                raise bad                       # a public client may leave it out; a wrong one is refused
             access, refresh = self._new_tokens()
             c.execute("UPDATE oauth_grants SET access_hash=?, access_expires=?, refresh_hash=?, refresh_expires=?,"
                       " prev_refresh_hash=?, last_used_at=? WHERE id=?",

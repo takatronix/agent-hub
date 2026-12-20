@@ -29,6 +29,13 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("oauth-revoke", help="OAuth のつながりを切る"); p.add_argument("grant_id", help="oauth-list の id、または all")
     a = ap.parse_args(argv)
     c = HubClient(a.hub, a.token)
+    if a.cmd.startswith("oauth-"):
+        try:
+            c.get("/api/oauth/grants")
+        except RuntimeError as e:
+            if "hub 404" in str(e):
+                sys.exit("この Hub の OAuth はオフ（Hub の .env に HUB_MCP_OAUTH_URL を書いて再起動するとオン）")
+            raise
 
     def show(v):
         print(json.dumps(v, ensure_ascii=False, indent=1))
