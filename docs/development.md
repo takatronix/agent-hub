@@ -177,6 +177,9 @@ PYTHONPATH=. python3 -m unittest tests.test_hub.StoreRecipeTest.test_review_pane
 | `test_notify.py` | `HUB_NTFY_URL` 無しは no-op、本文の組み立て、日本語タイトルはヘッダでなく本文へ、failed のタグ | `Notifier` を `urlopen` 差し替えで |
 | `test_league_fixes.py` | leaderboard が parallel（採点あり）を含み、採点なし parallel を除き、review_panel を従来どおり集計 | 純関数 |
 | `test_ui_features.py` / `test_ui_fixes.py` | `ui.py` の文字列検査: 定期実行 UI と API 配線、通知トグル、`jesc` によるインラインハンドラのエスケープ、実況ライン、フリート描画、スクロール追従の回帰 | `INDEX_HTML` を文字列として検査 |
+| `test_audit.py` | 流れの台帳の本体: 鎖がつながる、検証が書き換え・抜け・並べ替えを見つける、切り落とし・作り直しは witness で分かる、SQL の UPDATE / DELETE を断る、本文が入らない、書き込みスレッド（順番・1 行の失敗・flush）、設定の検査 | `Ledger` を直接。改ざんは sqlite を直に開いて行う |
+| `test_flow.py` | 台帳の配線: 全レシピ・MCP・鍵違い・断り・枠外の書き込み・成果物・定期・回収・読み出しが行になる、集計がハブの DB と合う、エージェントの口から設定も行も変えられない、連鎖の深さ、印、過去分の作り直し | HTTP（port 0）+ `fake` の `AgentWorker` |
+| `test_flow_ui.py` | `/flow`・`/settings` が配られる、台帳の文字がエスケープされる、インラインのハンドラが無い、外の物を読まない | `ui_flow.FLOW_JS` を文字列として検査 |
 | `test_grok_adapter.py` | `grok` アダプタ: 引数（`--verbatim`・sandbox・許可）、stream-json の正規化、上限・許可なし・異常終了、`allow_remotes` で断る時は CLI を起動しないこと | 一時フォルダに偽の `grok` 実行ファイル（Python スクリプト）を置いて `run_grok` を直接。`git init` もするので `git` が要る |
 
 ### テストを書くときの型

@@ -4,6 +4,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import threading
 import time
 from http import HTTPStatus
@@ -21,6 +22,7 @@ from .client import HubClient
 from .store import Store
 from .util import load_dotenv, now_iso
 from . import ui
+from . import audit
 
 
 class ApiError(Exception):
@@ -48,6 +50,10 @@ class Hub:
         self._notify_status: dict[str, str] = {}  # run_id -> last seen status (for idempotent notify)
         self._last_prune_day: str | None = None
         store.listeners.append(self._on_event)
+        # flow ledger (who -> whom, how much): its own file next to the hub DB. See audit.py / docs/audit.md
+        self.internal_secret = secrets.token_hex(16)    # marks the hub's own calls to itself (MCP over HTTP)
+        self.admin_token = os.environ.get("HUB_ADMIN_TOKEN") or None   # if set, needed to change ledger settings
+        self.ledger = audit.Ledger(store.db_path.parent / "audit.sqlite3", store, background=True)
         if reaper:
             threading.Thread(target=self._reaper, daemon=True, name="reaper").start()
         if scheduler:
@@ -119,6 +125,7 @@ class Hub:
             time.sleep(30)
             try:
                 self._tick_schedules()
+                self.ledger.tick()
                 day = now_iso()[:10]
                 if self._last_prune_day != day:
                     self._last_prune_day = day
@@ -273,11 +280,17 @@ class Handler(BaseHTTPRequestHandler):
         if not msgs or any(not isinstance(m, dict) for m in msgs):
             return self._json({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}, 400)
         port = self.server.server_address[1]
-        client = HubClient(url=f"http://127.0.0.1:{port}", token=self.hub.token)
-        out = [r for r in (mcp_server.handle(m, max_wait=self.hub.mcp_max_wait, client=client) for m in msgs) if r is not None]
+        client = HubClient(url=f"http://127.0.0.1:{port}", token=self.hub.token, headers=self._mcp_headers())
+        out = [r for r in (self._mcp_one(m, client) for m in msgs) if r is not None]
         if not out:
             return self._empty(202)
         return self._json(out if isinstance(data, list) else out[0])
+
+    def _mcp_headers(self) -> dict[str, str]:
+        return {}
+
+    def _mcp_one(self, msg: dict[str, Any], client: HubClient) -> dict[str, Any] | None:
+        return mcp_server.handle(msg, max_wait=self.hub.mcp_max_wait, client=client)
 
     # -- HTML ---------------------------------------------------------------
     def _html(self, path: str, query: dict) -> None:
@@ -487,7 +500,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def make_server(host: str, port: int, hub: Hub) -> ThreadingHTTPServer:
-    handler = type("HubHandler", (Handler,), {"hub": hub})
+    from .flow_http import FlowHandler     # Handler + the flow ledger's hooks, pages and /api/audit routes
+    handler = type("HubHandler", (FlowHandler,), {"hub": hub})
     srv = ThreadingHTTPServer((host, port), handler)
     srv.daemon_threads = True
     return srv
