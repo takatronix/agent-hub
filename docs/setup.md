@@ -77,6 +77,7 @@ curl -s -H "Authorization: Bearer <HUB_TOKEN>" http://<hub>:8765/api/agents
 | `HUB_TOKEN` | なし（= 認証なし） | 書き込みトークン。Runner / hubctl / MCP / UI の操作が使う。未設定だと全リクエストが素通り |
 | `HUB_READ_TOKEN` | なし | 閲覧専用トークン。`GET` と `/api/stream` のみ許可。ブラウザで見せるだけの用途 |
 | `HUB_MCP_TOKEN` | なし | `POST /mcp`（リモート MCP。Grok など）だけで通る専用トークン。`HUB_TOKEN` でも `/mcp` は通るが、インターネットに出す口はこちらを使う。[mcp-and-cli](mcp-and-cli.md#リモート-mcphttp--grok-など) |
+| `HUB_MCP_OAUTH_URL` | なし（オフ） | 外から見た `/mcp` の URL（`https://<node>.<tailnet>.ts.net/mcp`）。書くと `/mcp` の OAuth がオンになり、Claude の「カスタムコネクタ」からつなげる。Bearer の鍵はそのまま通る。`HUB_TOKEN` が無いハブではオンにならない。[mcp-and-cli](mcp-and-cli.md#claude-のカスタムコネクタoauth) |
 | `HUB_MCP_MAX_WAIT` | `45` | `POST /mcp` で待つツール（`dispatch` など）を打ち切る秒数。リモートのクライアントが先にあきらめない長さにする |
 | `HUB_DATA_DIR` | `~/.agent-hub` | `hub.sqlite3`（+ `-wal` `-shm`）と `artifacts/` の置き場所。変えるなら**絶対パス** |
 | `HUB_LOG` | 未設定 | 何か値を入れるとアクセスログを stdout に出す |

@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 from .recipes import Orchestrator
 from . import league
 from . import mcp_server
+from . import oauth as oauth_mod
 from .notify import Notifier
 from .client import HubClient
 from .store import Store
@@ -37,12 +38,21 @@ class Hub:
 
     def __init__(self, store: Store, token: str | None, read_token: str | None, reaper: bool = True,
                  scheduler: bool = True, notifier: Notifier | None = None, mcp_token: str | None = None,
-                 mcp_max_wait: float = 45.0):
+                 mcp_max_wait: float = 45.0, mcp_oauth_url: str | None = None):
         self.store = store
         self.token = token or None
         self.read_token = read_token or None
         self.mcp_token = mcp_token or None      # extra token accepted only by POST /mcp (remote MCP clients such as Grok)
         self.mcp_max_wait = mcp_max_wait        # cap on blocking MCP tool calls over HTTP (seconds)
+        self.oauth: oauth_mod.OAuth | None = None  # OAuth for POST /mcp (Claude のカスタムコネクタ). Off unless configured
+        if mcp_oauth_url:
+            if not self.token:
+                print("oauth: HUB_TOKEN が無いので OAuth はオフのまま（合言葉を出す口を守れない）", flush=True)
+            else:
+                try:
+                    self.oauth = oauth_mod.OAuth(store, mcp_oauth_url)
+                except ValueError as e:
+                    print(f"oauth: HUB_MCP_OAUTH_URL が使えないので OAuth はオフのまま: {e}", flush=True)
         self.orch = Orchestrator(store)
         self.notifier = notifier or Notifier()
         self.subscribers: list[tuple[str | None, queue.Queue]] = []
@@ -175,6 +185,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt: str, *args: Any) -> None:
         if os.environ.get("HUB_LOG"):
+            if self.hub.oauth is not None and args and isinstance(args[0], str):
+                # OAuth がオンの間は、どの道の query も access log に残さない（state・PKCE・誤って query に付いたトークン）
+                args = (re.sub(r"\?\S*", "?…", args[0]),) + args[1:]
             super().log_message(fmt, *args)
 
     # -- plumbing -----------------------------------------------------------
@@ -190,10 +203,24 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self, method: str) -> None:
         url = urlsplit(self.path)
         path, query = url.path, parse_qs(url.query)
-        n = int(self.headers.get("Content-Length") or 0)
+        oa = self.hub.oauth
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            if oa is None:
+                raise                           # OAuth がオフの間は今まで通り
+            self.close_connection = True
+            return self._json({"error": "bad Content-Length"}, 400)
+        if oa is not None and oa.is_public_path(path):
+            # repeated OAuth parameters must be seen as repeated, blank or not
+            return self._oauth_public(oa, method, path, parse_qs(url.query, keep_blank_values=True), n)
         self._raw_body = self.rfile.read(n) if n > 0 else b""
         try:
             if not self._authorized(method, path, query):
+                if oa is not None and path == "/mcp":
+                    # tell OAuth clients where to start (RFC 9728); same status and body as before
+                    return self._json({"error": "unauthorized"}, 401, {"WWW-Authenticate": oa.www_authenticate(
+                        invalid_token=bool(self.headers.get("Authorization")))})
                 raise ApiError(401, "unauthorized")
             if path == "/mcp":
                 self._mcp(method)
@@ -226,6 +253,9 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if path == "/mcp" and hub.mcp_token and presented == hub.mcp_token:
             return True
+        if path == "/mcp" and hub.oauth is not None and auth.lower().startswith("bearer ") \
+                and hub.oauth.check_access(auth[7:].strip()):
+            return True     # OAuth access token: header only, POST /mcp only — same reach as HUB_MCP_TOKEN
         if is_read and hub.read_token and presented == hub.read_token:
             return True
         return False
@@ -242,12 +272,14 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "body must be an object")
         return data
 
-    def _json(self, value: Any, status: int = 200) -> None:
+    def _json(self, value: Any, status: int = 200, headers: dict[str, str] | None = None) -> None:
         body = json.dumps(value, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -264,6 +296,50 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(k.replace("_", "-"), v)
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    # -- OAuth for /mcp (only reachable when Hub.oauth is set) -----------------
+    def _oauth_public(self, oa: oauth_mod.OAuth, method: str, path: str, query: dict, n: int) -> None:
+        """Discovery, client registration, consent page and token endpoint: no bearer token, small bodies only."""
+        refuse = lambda code: (code, {"Content-Type": "application/json; charset=utf-8"}, b'{"error": "invalid_request"}')  # noqa: E731
+        try:
+            raw = b""
+            if n > oauth_mod.MAX_BODY:
+                self.close_connection = True    # the body stays unread
+                status, headers, body = refuse(413)
+            elif self.headers.get("Transfer-Encoding") is not None or len(lengths := self.headers.get_all("Content-Length") or []) > 1 \
+                    or any(not re.fullmatch(r"[0-9]+", v.strip()) for v in lengths) \
+                    or len(raw := self.rfile.read(n) if n > 0 else b"") != n:
+                self.close_connection = True    # framing we do not understand, or a body cut short: act on nothing
+                status, headers, body = refuse(400)
+            else:
+                try:
+                    status, headers, body = oa.handle(method, path, query, raw)
+                except Exception as e:  # noqa: BLE001 - never echo internals on the public side
+                    try:
+                        print(f"oauth: 内部エラー {type(e).__name__}", flush=True)
+                    except OSError:
+                        pass
+                    status, headers, body = 500, {"Content-Type": "application/json; charset=utf-8"}, b'{"error": "server_error"}'
+            self.send_response(status)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _oauth_admin(self, method: str, path: str) -> None:
+        """Owner side (hubctl oauth-*). Reached through /api, so the write token (read token for the list) is needed."""
+        oa = self.hub.oauth
+        assert oa is not None                   # _api routes here only while OAuth is on
+        if path == "/api/oauth/passcode" and method == "POST":
+            return self._json(oa.issue_passcode(), 201)
+        if path == "/api/oauth/grants" and method == "GET":
+            return self._json({"grants": oa.list_grants(), "resource": oa.mcp_url})
+        if (mm := re.fullmatch(r"/api/oauth/grants/([A-Za-z0-9_]+)/revoke", path)) and method == "POST":
+            return self._json({"revoked": oa.revoke(mm.group(1))})
+        raise ApiError(404, f"no route {method} {path}")
 
     # -- MCP over HTTP (Streamable HTTP, stateless, JSON responses) ----------
     def _mcp(self, method: str) -> None:
@@ -307,6 +383,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/health":
             return self._json({"ok": True, "time": time.time()})
+        if self.hub.oauth is not None and path.startswith("/api/oauth/"):
+            return self._oauth_admin(method, path)
         if path == "/api/projects" and method == "GET":
             return self._json({"projects": st.list_projects()})
         if path == "/api/projects" and method == "POST":
@@ -515,9 +593,12 @@ def main() -> None:
     store = Store(data_dir / "hub.sqlite3", data_dir / "artifacts")
     notifier = Notifier(os.environ.get("HUB_PUBLIC_URL"), os.environ.get("HUB_NTFY_URL"))
     hub = Hub(store, os.environ.get("HUB_TOKEN"), os.environ.get("HUB_READ_TOKEN"), notifier=notifier,
-              mcp_token=os.environ.get("HUB_MCP_TOKEN"), mcp_max_wait=float(os.environ.get("HUB_MCP_MAX_WAIT") or 45))
+              mcp_token=os.environ.get("HUB_MCP_TOKEN"), mcp_max_wait=float(os.environ.get("HUB_MCP_MAX_WAIT") or 45),
+              mcp_oauth_url=os.environ.get("HUB_MCP_OAUTH_URL"))
     srv = make_server(host, port, hub)
     print(f"agent-hub listening on http://{host}:{port}  (data: {data_dir}, auth: {'token' if hub.token else 'OPEN'})", flush=True)
+    if hub.oauth is not None:
+        print("oauth: /mcp の OAuth はオン（Bearer の鍵もそのまま通る）", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
